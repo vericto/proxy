@@ -151,12 +151,16 @@ commit:
 
 ```bash
 v=5.2.0 t=x86_64-unknown-linux-gnu
-base=https://github.com/vericto/vericto-proxy/releases/download/v$v
+base=https://github.com/vericto/proxy/releases/download/v$v
 curl -fL -O "$base/vericto-proxy-$t.tar.xz" -O "$base/vericto-proxy-$t.tar.xz.sha256"
 shasum -a 256 -c "vericto-proxy-$t.tar.xz.sha256"
-gh attestation verify "vericto-proxy-$t.tar.xz" --repo vericto/vericto-proxy
+gh attestation verify "vericto-proxy-$t.tar.xz" --repo vericto/proxy
 tar -xJf "vericto-proxy-$t.tar.xz"   # vericto-proxy-$t/vericto-proxy
 ```
+
+For 5.2.0 and earlier the `gh attestation verify` line above returns HTTP 404;
+those attestations were signed under this repository's previous owner name and
+have to be fetched explicitly, as described under [Docker](#docker).
 
 On Windows, check the `.zip` with `Get-FileHash -Algorithm SHA256` against its
 `.sha256` file (or `gh attestation verify`) and unpack it with `Expand-Archive`.
@@ -436,10 +440,10 @@ GitHub Actions) that ties their digest to this repository, the release workflow
 and the commit. Verify one before you deploy it, and deploy by digest:
 
 ```bash
-gh attestation verify oci://ghcr.io/vericto/vericto-proxy:<version> --repo vericto/vericto-proxy
+gh attestation verify oci://ghcr.io/vericto/proxy:<version> --repo vericto/proxy
 
 # Docker Hub (4.14.1 and later): the same digest, attested under its Docker Hub name
-gh attestation verify oci://docker.io/vericto/vericto-proxy:<version> --repo vericto/vericto-proxy
+gh attestation verify oci://docker.io/vericto/vericto-proxy:<version> --repo vericto/proxy
 ```
 
 Each platform image (4.15.2 and later) also carries a signed SPDX SBOM attestation,
@@ -447,9 +451,29 @@ made for the platform manifest's digest (`docker buildx imagetools inspect` list
 both):
 
 ```bash
-gh attestation verify oci://ghcr.io/vericto/vericto-proxy@<platform digest> \
-  --repo vericto/vericto-proxy --predicate-type https://spdx.dev/Document/v2.3
+gh attestation verify oci://ghcr.io/vericto/proxy@<platform digest> \
+  --repo vericto/proxy --predicate-type https://spdx.dev/Document/v2.3
 ```
+
+**Releases up to and including 5.2.0 need a different command.** They were
+published while this repository belonged to the personal account then named
+`vericto`, which was renamed to `vericto-admin` before the move to the `vericto`
+organisation. Their attestations were signed and stored and are valid, but
+`gh attestation verify --repo` cannot find them: GitHub indexes an attestation
+under the account that signed it, and the signing certificate names that account
+by its former name. Those images also remain at `ghcr.io/vericto-admin/vericto-proxy`.
+Fetch the bundle and verify it offline:
+
+```bash
+digest=sha256:...   # index digest, from `docker buildx imagetools inspect`
+gh api "users/vericto-admin/attestations/$digest" --jq '.attestations[].bundle' > bundle.jsonl
+gh attestation verify "oci://ghcr.io/vericto-admin/vericto-proxy@$digest" \
+  --bundle bundle.jsonl --repo vericto/vericto-proxy
+```
+
+The same two steps verify the SBOM attestation (pass the platform digest and
+`--predicate-type https://spdx.dev/Document/v2.3`) and the release binaries
+(pass the file path instead of the `oci://` reference).
 
 The runtime base is [Chainguard `glibc-dynamic`](https://images.chainguard.dev/directory/image/glibc-dynamic/overview)
 (4.15.2 and later; `debian:bookworm-slim` before): glibc, libgcc and the CA bundle,
