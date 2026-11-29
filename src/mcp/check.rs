@@ -242,6 +242,7 @@ pub fn check_sql(rt: &Arc<Runtime>, caller: &Caller, args: &Value) -> ToolOutput
             &block.block_id,
             all_lines.clone(),
         )];
+        
         let structured = json!({
             "passed": false,
             "summary": { "total": statements.len(), "blocked": statements.len(), "flagged": 0, "monitored": 0, "allowed": 0, "parse_errors": 0 },
