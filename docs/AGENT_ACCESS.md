@@ -77,7 +77,7 @@ Known limits come from the engine, which works from the SQL alone: a view or
 function over a table is not resolved to it (grant the view itself), and an
 unqualified column in a multi-table query must be allowed in every table it could
 belong to (qualify it). See the
-[engine documentation](https://github.com/vericto/vericto-engine#agent-access-allowlists-vericto-087).
+[engine documentation](https://github.com/vericto/engine#agent-access-allowlists-vericto-087).
 
 ## Kill switch (VERICTO-105)
 

@@ -53,7 +53,11 @@ fn cla_workflow_uses_the_permanent_v1_1_document_and_record() {
     let workflow = root(".github/workflows/cla.yml");
     assert!(workflow.contains("const claPath = \"legal/cla/1.1.md\";"));
     assert!(workflow.contains("signatures/v1.1/cla.json"));
-    assert!(workflow.contains("const exemptAccounts = new Set([\"vericto\", \"donkan168\"]);"));
+    // `vericto-admin` is the maintainer account under its current name, kept alongside
+    // `vericto` because commits authored before the rename still carry the old login.
+    assert!(workflow.contains(
+        "const exemptAccounts = new Set([\"vericto\", \"vericto-admin\", \"donkan168\"]);"
+    ));
     assert!(workflow.contains(
         "const allowedBots = new Set([\"vericto-bot[bot]\", \"dependabot[bot]\", \"github-actions[bot]\"]);"
     ));
@@ -87,7 +91,7 @@ fn image_and_dependency_notices_use_the_same_license() {
     assert!(about.contains("[vericto-engine]\naccepted = [\"AGPL-3.0-only\"]"));
 
     let notice = root("NOTICE");
-    assert!(notice.contains("Version 5.2.0 of\n  the proxy pins version 5.1.0 of the engine"));
+    assert!(notice.contains("Version 5.2.1 of\n  the proxy pins version 5.1.0 of the engine"));
     assert!(notice.contains("RUNTIME_BASE_LICENSES"));
     assert!(
         root("third-party/runtime-base.txt")

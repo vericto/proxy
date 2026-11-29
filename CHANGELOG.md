@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.2.1] - 2026-11-28
+
+**The move to the `vericto` organization.** This repository is now
+`github.com/vericto/proxy`, so release images publish to `ghcr.io/vericto/proxy`
+and the release URLs changed. Patch release: documentation, metadata and CI only,
+no change to the proxy itself.
+
+### Changed
+
+- `repository` in `Cargo.toml` is `https://github.com/vericto/proxy`. The Homebrew
+  formula and the shell installer that cargo-dist generates take their download
+  URLs from it, and the formula check in `homebrew-publish.yml` matches the same
+  name. Images for this release and later are at `ghcr.io/vericto/proxy`;
+  5.2.0 and earlier stay at `ghcr.io/vericto/vericto-proxy`, with the same digests.
+  The Docker Hub name is unchanged.
+- Repository links in `README.md`, `docs/`, `SECURITY.md`, `CONTRIBUTING.md` and the
+  issue templates point at the current names, `vericto/proxy` and `vericto/engine`,
+  instead of relying on GitHub's rename redirect.
+
+### Documentation
+
+- `README.md` explains why `gh attestation verify --repo` returns `HTTP 404` for
+  5.2.0 and earlier, and gives the command that does verify them. GitHub indexes an
+  attestation under the account that signed it; those were signed by the personal
+  account then named `vericto`, since renamed `vericto-admin`. The signatures are
+  unaffected, and the procedure is verified against 5.2.0 for both the provenance
+  (index digest) and the SBOM (platform digest).
+
+### Fixed
+
+- The CLA check no longer fails on maintainer commits. Its exempt list matches
+  logins exactly and does not follow a rename, so it now lists `vericto-admin`
+  alongside `vericto`.
+
 ## [5.2.0] - 2026-11-16
 
 **Hard mode for `vericto-proxy mcp`: MySQL and MariaDB, the URL in the OS
@@ -3368,7 +3402,8 @@ the service now targets the rebranded engine.
 - Optional control-plane link: ruleset hot-sync and telemetry reporting.
 - `/health` and `/metrics` (p50/p99 latency) endpoints.
 
-[Unreleased]: https://github.com/vericto/vericto-proxy/compare/v5.1.0...HEAD
+[Unreleased]: https://github.com/vericto/proxy/compare/v5.2.1...HEAD
+[5.2.1]: https://github.com/vericto/proxy/compare/v5.2.0...v5.2.1
 [5.2.0]: https://github.com/vericto/vericto-proxy/compare/v5.1.0...v5.2.0
 [5.1.0]: https://github.com/vericto/vericto-proxy/compare/v5.0.2...v5.1.0
 [5.0.2]: https://github.com/vericto/vericto-proxy/compare/v5.0.1...v5.0.2

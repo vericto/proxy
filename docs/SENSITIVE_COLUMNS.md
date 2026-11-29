@@ -69,4 +69,4 @@ masked event is no larger than any other.
 
 Known limits come from the engine, which works from the SQL alone: a view, function or
 partition over a tagged table is not covered unless it is tagged too. See the
-[engine documentation](https://github.com/vericto/vericto-engine#sensitive-columns-vericto-085).
+[engine documentation](https://github.com/vericto/engine#sensitive-columns-vericto-085).

@@ -427,7 +427,7 @@ jobs:
 
       # Same attestation as on GHCR, for the Docker Hub name of the same digest,
       # stored in Docker Hub next to the image. Verify with
-      # `gh attestation verify oci://docker.io/vericto/vericto-proxy:<version> --repo vericto/vericto-proxy`.
+      # `gh attestation verify oci://docker.io/vericto/vericto-proxy:<version> --repo vericto/proxy`.
       # actions/attest documents "docker.io" (not index.docker.io) as the
       # registry part for Docker Hub.
       - name: Attest build provenance

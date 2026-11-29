@@ -1,6 +1,6 @@
 # Custom cargo-dist publish job: push the Homebrew formula to the tap.
 #
-# Copied from vericto/vericto-cli (.github/workflows/homebrew-publish.yml) and
+# Copied from vericto/cli (.github/workflows/homebrew-publish.yml) and
 # adapted to this repository.
 #
 # Why a custom job instead of the built-in `publish-jobs = ["homebrew"]`? The
@@ -84,7 +84,7 @@ jobs:
 
             # Every archive the formula points at must be one of this release's
             # four macOS/Linux archives, pinned by the SHA-256 in sha256.sum.
-            urls=$(grep -c "^ *url \"https://github.com/vericto/vericto-proxy/releases/download/v${version}/" "$formula" || true)
+            urls=$(grep -c "^ *url \"https://github.com/vericto/proxy/releases/download/v${version}/" "$formula" || true)
             [ "$urls" -eq 4 ] || { echo "::error::${filename} has ${urls} v${version} release URLs, expected 4"; exit 1; }
             [ "$(grep -c '^ *url "' "$formula")" -eq 4 ] || { echo "::error::${filename} has URLs outside the v${version} release"; exit 1; }
             while read -r sum; do

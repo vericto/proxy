@@ -2,7 +2,7 @@
 members = ["cargo:."]
 
 # Config for 'dist' (cargo-dist): the native binaries attached to each GitHub
-# Release, the same way vericto/vericto-cli publishes its own. dist generates
+# Release, the same way vericto/cli publishes its own. dist generates
 # .github/workflows/release.yml from this file (`dist generate`); the container
 # image is published by .github/workflows/docker.yml on the same tags.
 [dist]
@@ -25,7 +25,7 @@ installers = ["shell", "homebrew"]
 tap = "vericto/homebrew-tap"
 formula = "vericto-proxy"
 # The formula is pushed to the tap by a CUSTOM publish job
-# (.github/workflows/homebrew-publish.yml), as in vericto/vericto-cli, rather
+# (.github/workflows/homebrew-publish.yml), as in vericto/cli, rather
 # than the built-in "homebrew" one: HOMEBREW_TAP_TOKEN, which can write to the
 # tap, lives in the reviewer-gated `prod` GitHub Environment, and the built-in
 # job declares no environment, so it could only read a repository secret that
@@ -60,7 +60,7 @@ cache-builds = false
 
 # Keyless build provenance: each artifact gets a Sigstore-backed GitHub
 # attestation tying it to this repo, the workflow and the commit, verifiable
-# with `gh attestation verify <artifact> --repo vericto/vericto-proxy`. SHA-256
+# with `gh attestation verify <artifact> --repo vericto/proxy`. SHA-256
 # checksums (`sha256.sum` + per-artifact `.sha256`) ship alongside.
 github-attestations = true
 
@@ -89,7 +89,7 @@ clang = { version = "*", targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown
 # a movable tag: dist writes these into the workflow on `dist generate`. Bump
 # them here (same major as dist expects) and regenerate; Dependabot does not
 # touch release.yml (see .github/dependabot.yml), since a hand edit there makes
-# `dist plan` fail on the stale file. Same pins as vericto/vericto-cli.
+# `dist plan` fail on the stale file. Same pins as vericto/cli.
 [dist.github-action-commits]
 "actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803" # v6.1.0
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7.0.2
