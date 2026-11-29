@@ -20,7 +20,7 @@ path = "src/main.rs"
 [dependencies]
 # AST engine, Vericto's own AGPL-3.0-only library. Keep the proxy and engine
 # major release aligned so the public binary has one Vericto license path.
-vericto-engine = { git = "https://github.com/vericto/vericto-engine", tag = "v5.1.0" }
+vericto-engine = { git = "https://github.com/vericto/engine", tag = "v5.1.0" }
 
 # PostgreSQL query normalization for sanitized telemetry (literals → $1, $2…).
 # Same major version the engine uses, so libpg_query resolves to a single build.

@@ -2901,7 +2901,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "vericto-engine"
 version = "5.1.0"
-source = "git+https://github.com/vericto/vericto-engine?tag=v5.1.0#ec34a2714aef7d9d075dd061c28ab6b92a28baa9"
+source = "git+https://github.com/vericto/engine?tag=v5.1.0#ec34a2714aef7d9d075dd061c28ab6b92a28baa9"
 dependencies = [
  "pg_query",
  "regex",
