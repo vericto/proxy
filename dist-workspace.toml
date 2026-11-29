@@ -26,8 +26,9 @@ tap = "vericto/homebrew-tap"
 formula = "vericto-proxy"
 # The formula is pushed to the tap by a CUSTOM publish job
 # (.github/workflows/homebrew-publish.yml), as in vericto/cli, rather
-# than the built-in "homebrew" one: HOMEBREW_TAP_TOKEN, which can write to the
-# tap, lives in the reviewer-gated `prod` GitHub Environment, and the built-in
+# than the built-in "homebrew" one: the private key of the `vericto-publisher`
+# App, which mints the token that writes to the tap, lives in the reviewer-gated
+# `prod` GitHub Environment, and the built-in
 # job declares no environment, so it could only read a repository secret that
 # any workflow in this public repo can reach. (With the tap set and the
 # built-in job off, `dist plan` warns that the Homebrew publish job is
@@ -80,8 +81,8 @@ libclang-dev = { version = "*", targets = ["x86_64-unknown-linux-gnu", "aarch64-
 clang = { version = "*", targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] }
 
 # The custom Homebrew job (.github/workflows/homebrew-publish.yml) only reads
-# this run's artifacts and pushes to the tap with HOMEBREW_TAP_TOKEN; it needs
-# nothing from the workflow's GITHUB_TOKEN beyond contents: read.
+# this run's artifacts and pushes to the tap with an installation token it mints
+# itself; it needs nothing from the workflow's GITHUB_TOKEN beyond contents: read.
 [dist.github-custom-job-permissions]
 "homebrew-publish" = { contents = "read" }
 
