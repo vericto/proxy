@@ -1,6 +1,6 @@
 [package]
 name = "vericto-proxy"
-version = "5.2.0"
+version = "5.2.1"
 edition = "2024"
 rust-version = "1.88"
 # Also the `desc` of the Homebrew formula cargo-dist generates (vericto-proxy.rb):
@@ -10,7 +10,7 @@ description = "Database guardrails for AI agents: TCP proxy and MCP server that 
 license = "AGPL-3.0-only"
 # The formula's `homepage`.
 homepage = "https://vericto.com"
-repository = "https://github.com/vericto/vericto-proxy"
+repository = "https://github.com/vericto/proxy"
 readme = "README.md"
 
 [[bin]]

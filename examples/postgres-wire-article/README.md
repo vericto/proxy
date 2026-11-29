@@ -31,7 +31,7 @@ To test a published release, provide a digest-pinned image:
 
 ```bash
 BUILD_LOCAL=0 \
-VERICTO_IMAGE='ghcr.io/vericto/vericto-proxy@sha256:<64-hex-digest>' \
+VERICTO_IMAGE='ghcr.io/vericto/proxy@sha256:<64-hex-digest>' \
 ./run.sh
 ```
 

@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "vericto-proxy"
-version = "5.2.0"
+version = "5.2.1"
 dependencies = [
  "arc-swap",
  "async-trait",

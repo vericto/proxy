@@ -15,7 +15,7 @@ respectful, constructive, and technically precise.
 ## What belongs here
 
 The proxy sits on the database wire protocol and calls
-[vericto-engine](https://github.com/vericto/vericto-engine) in-process to decide
+[vericto-engine](https://github.com/vericto/engine) in-process to decide
 each query. Contributions that fit here:
 
 - **Wire protocol** — PostgreSQL and MySQL message handling (`src/tcp/`).
@@ -89,7 +89,7 @@ VERICTO_TEST_MYSQL_URL=mysql://root:secret@127.0.0.1:3306 cargo test sensitive_t
 ## Adding a new rule
 
 Rules are implemented and tested in
-[vericto-engine](https://github.com/vericto/vericto-engine) — see its
+[vericto-engine](https://github.com/vericto/engine) — see its
 CONTRIBUTING guide. Once a rule ships in an engine release, the proxy picks it up
 in two steps:
 

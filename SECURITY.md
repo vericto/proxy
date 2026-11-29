@@ -11,7 +11,7 @@ Report it privately, by either channel:
 
 - Email **security@vericto.com**.
 - Open a private report on GitHub:
-  [Report a vulnerability](https://github.com/vericto/vericto-proxy/security/advisories/new)
+  [Report a vulnerability](https://github.com/vericto/proxy/security/advisories/new)
   (Security tab → "Report a vulnerability"). Only the maintainers can see it.
 
 Include:
@@ -42,7 +42,7 @@ High-priority issues for this proxy include:
   allowed instead of blocked when the policy says to block it.
 
 Issues in rule evaluation itself can be reported here or to
-[vericto-engine](https://github.com/vericto/vericto-engine/security); we route
+[vericto-engine](https://github.com/vericto/engine/security); we route
 them to the right repository.
 
 ## Disclosure process
