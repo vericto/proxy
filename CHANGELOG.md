@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A recording of the README's own Docker demo, under the title.** It drives the
+  published image against a throwaway Postgres, so the first thing a reader sees
+  is the proxy refusing `DELETE FROM users` on the wire rather than a description
+  of it. The demo now also sends `DELETE FROM users WHERE 1=1`, which is blocked
+  as `VERICTO-003`: the way around a missing `WHERE` that everyone tries first.
+- `tcp::fake_pg_tests::the_readme_demo_is_what_the_proxy_does`, which asserts
+  every statement of that demo through the session entrypoint — the two refusals
+  with their SQLSTATE and rule code, and that the other two reach the database.
+  `VERICTO-003` was asserted nowhere in the suite, so the case the demo leans on
+  could have changed without the README or the recording noticing.
+- `.github/workflows/startup-failure-guard.yml`, a daily check that fails when a
+  workflow run in this repository could not start. GitHub began blocking
+  `pull_request_target` by default in public repositories on 2026-12-02; the CLA
+  check stopped starting here too, and because a required check that never
+  reports leaves a pull request waiting rather than failing, it went unnoticed
+  for days.
+
+### Security
+
+- **`serde_json` 1.0.154 to 1.0.157**, which clears RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0649. Both were failing `cargo-deny` on every open pull request.
+  Of the two, **0650 is the one that reaches this code**: parsing a `Value` from
+  untrusted input could overflow the stack, and MCP mode does exactly that with
+  whatever the agent sends (`src/mcp/stdio.rs` and `src/mcp/http.rs` parse the
+  JSON-RPC message into `serde_json::Value` before anything validates it). 0649
+  needs `serde_json::value::RawValue`, which this crate never constructs.
+- `pin-project-lite` 0.2.17 to 0.2.19: 0.2.17 was yanked, which `cargo-deny`
+  rejects. `THIRD_PARTY_LICENSES` is regenerated for both versions.
+
+### Fixed
+
+- **`recheck` on the CLA check now states the verdict itself.** When the
+  `pull_request_target` run never starts, no check run attaches to the head
+  commit and the pull request waits on a check that will never report;
+  commenting `recheck` did not clear it, because the re-run it attempted matched
+  only a `failure` conclusion and a run that cannot start ends in
+  `startup_failure`. The job now publishes a CLA commit status on the
+  `issue_comment` path and re-runs any conclusion a re-run could clear.
+
 ## [5.2.1] - 2026-11-28
 
 **The move to the `vericto` organization.** This repository is now
