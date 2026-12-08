@@ -164,15 +164,14 @@ gh attestation verify "vericto-proxy-$t.tar.xz" --repo vericto/proxy
 tar -xJf "vericto-proxy-$t.tar.xz"   # vericto-proxy-$t/vericto-proxy
 ```
 
-For 5.2.0 and earlier that `gh attestation verify` returns `HTTP 404`. Those
-attestations exist and are valid, but they were signed before this repository
-moved, so they are not indexed under its current name; [Docker](#docker) has the
-command that verifies them.
+For 5.2.0 and earlier that last command returns `HTTP 404` and needs an offline
+check instead; that one, and what else each archive is signed with, are in
+[docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md).
 
 On Windows, check the `.zip` with `Get-FileHash -Algorithm SHA256` against its
-`.sha256` file (or `gh attestation verify`) and unpack it with `Expand-Archive`.
-There is no PowerShell installer yet. Each archive also carries `LICENSE`,
-`NOTICE` and `THIRD_PARTY_LICENSES`.
+`.sha256` file and unpack it with `Expand-Archive`. There is no PowerShell
+installer yet. Each archive also carries `LICENSE`, `NOTICE` and
+`THIRD_PARTY_LICENSES`.
 
 The binaries are the plain release build; the container image adds
 profile-guided optimization, which runs a statement in fewer instructions
@@ -183,8 +182,19 @@ source instead, see [CONTRIBUTING.md](CONTRIBUTING.md#run-from-source).
 
 ## Architecture position
 
+The same engine and the same rules sit in several places. This proxy is the one
+that enforces on the wire, and it is the only one a client cannot skip:
+
+![Where the SQL comes from, what Vericto does with it, and where it goes: AI agents, applications and CI all send statements to Vericto, which parses each one to an AST, evaluates the rules and returns a verdict. A DELETE with no WHERE goes back to the sender blocked as VERICTO-001 with a fix, a filtered DELETE reaches PostgreSQL allowed, and a SELECT of a sensitive column reaches MySQL with that column masked](assets/architecture.png)
+
+Two of those paths are this repository. An **application or ORM** points its
+`DATABASE_URL` host at the proxy instead of the real database, and nothing else
+changes: the driver is unaware of it. An **agent** either connects the same way,
+or talks to `vericto-proxy mcp`, which keeps the connection string on the proxy
+side and never gives it to the model ([MCP](#mcp-an-agent-runs-sql-through-vericto-proxy-mode)).
+
 ```
-Your app / ORM
+Your app / ORM, or an agent over MCP
      │
      │  SQL wire protocol (proxy listen port, default 5433)
      ▼
@@ -195,8 +205,11 @@ Your app / ORM
  Real database upstream
 ```
 
-Point your `DATABASE_URL` host at `vericto-proxy` instead of your real database.
-No code changes required — your ORM/driver is unaware of the proxy.
+The other paths in the diagram are not this proxy, and the difference matters:
+the proxy speaks two wire protocols, PostgreSQL and MySQL/MariaDB. Oracle, SQL
+Server, Snowflake and SQLite are reachable through the SDKs, the CLI and
+`check-sql`, which **advise** rather than enforce, because nothing sits in the
+connection to stop the statement.
 
 ---
 
@@ -216,33 +229,23 @@ Lower-severity findings — `SELECT *` without `WHERE`, `SELECT` without `LIMIT`
 blocked. With the control-plane link on, the workspace policy decides the action
 for each severity.
 
-**Bounded reads (4.17.0).** To cap what an agent reads instead of only flagging
+**Bounded reads.** To cap what an agent reads instead of only flagging
 it, a business policy with `action: { rewrite_limit: n }` (the LIMIT cap template
 in rewrite mode) makes the proxy forward the statement with `LIMIT n` added, or a
 larger `LIMIT` lowered, on Postgres and MySQL, simple and prepared statements. It
 needs `VERICTO_POLICY_RULES=enforce`; see
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md#business-policy-rules-preview-off-by-default).
 
-A blocked query is returned as a **native error** for the active protocol (see
-the table above), so no special handling is needed in your application.
+A blocked query is returned as a **native error** for the active protocol —
+`ErrorResponse` with SQLSTATE 42501 on PostgreSQL, `ERR_Packet` with ERROR 1142 on
+MySQL — so no special handling is needed in your application.
 
-**PostgreSQL pipelines and prepared statements (4.17.3).** Local block and
-session-context replies are ordered at the exact position of their upstream
-response cycle, after every earlier pipelined result. Backend messages are framed,
-so even a large row or COPY message is never split by a synthetic reply. Named and
-unnamed prepared SQL is checked again at Bind and Execute after a rules, policy,
-principal or session-context refresh; business policies that may read the time
-(`time.*`) are checked on every Execute, the others keep the verdict reached under the
-same rules, policy, bundle and session context (see
-[docs/CONFIGURATION.md](docs/CONFIGURATION.md)). If a mask or `rewrite_limit` would now require different SQL, the
-proxy returns `VERICTO-PREPARED-STALE` and the client must close and prepare the
-statement again. Portals retain the plan they bound even after their source
-statement is closed or replaced. PostgreSQL COPY BOTH/replication is rejected by
-closing the session rather than risk response mis-ordering. A FunctionCall denied
-by an agent-access policy also closes, because a Query-based ordering marker would
-change unnamed-statement state. MySQL behavior is unchanged in this patch: a MySQL
-prepared statement is still checked when prepared, not refreshed when it is later
-executed.
+A refusal written by the proxy is placed where the database's own answer would
+have been, so a pipelined client reads its results in the order it sent them, and
+a prepared statement is checked again when the rules, the policy or the session
+context change under it. Those mechanics, the two cases that close the session
+instead of answering, and how MySQL differs are in
+[docs/POSTGRES_WIRE.md](docs/POSTGRES_WIRE.md).
 
 ---
 
@@ -289,7 +292,7 @@ session (`SET ROLE`, `USE`, `COM_CHANGE_USER` and the like are denied). A policy
 The full behaviour (name resolution, writes and locks, policy changes on open
 sessions, telemetry, known limits) is in [docs/AGENT_ACCESS.md](docs/AGENT_ACCESS.md).
 
-**Kill switch (4.18.0).** When an owner or admin blocks an agent (or every agent of
+**Kill switch.** When an owner or admin blocks an agent (or every agent of
 the workspace) from the dashboard's Incident response panel, the proxy refuses every
 statement of that database user from its next rule sync with `VERICTO-105` and the
 kill-switch message the Runtime API returns, before anything is evaluated and in
@@ -301,7 +304,7 @@ the block. Lifting the block restores the session at the following sync. See
 
 ## MCP: an agent runs SQL through Vericto (Proxy mode)
 
-`vericto-proxy mcp` (4.21.0) is an MCP server for AI agents: Claude Code, Cursor,
+`vericto-proxy mcp` is an MCP server for AI agents: Claude Code, Cursor,
 Codex or any MCP client gets an `execute_sql` tool and **no database credential**.
 Each statement is evaluated first, and the server runs exactly what it evaluated (or
 the policy's rewrite of it) on PostgreSQL, MySQL or MariaDB (`mysql://`, `mariadb://`,
@@ -445,43 +448,18 @@ docker run --rm \
 docker pull ghcr.io/vericto/proxy:5.2.1
 ```
 
-Images released from now on carry a build provenance attestation (Sigstore,
-GitHub Actions) that ties their digest to this repository, the release workflow
-and the commit. Verify one before you deploy it, and deploy by digest:
+Images carry a build provenance attestation and a signed SPDX SBOM. Verify one
+before you deploy it, and deploy by digest:
 
 ```bash
 gh attestation verify oci://ghcr.io/vericto/proxy:<version> --repo vericto/proxy
-
-# Docker Hub (4.14.1 and later): the same digest, attested under its Docker Hub name
-gh attestation verify oci://docker.io/vericto/vericto-proxy:<version> --repo vericto/proxy
 ```
 
-Each platform image (4.15.2 and later) also carries a signed SPDX SBOM attestation,
-made for the platform manifest's digest (`docker buildx imagetools inspect` lists
-both):
-
-```bash
-gh attestation verify oci://ghcr.io/vericto/proxy@<platform digest> \
-  --repo vericto/proxy --predicate-type https://spdx.dev/Document/v2.3
-```
-
-**Up to and including 5.2.0, verify offline instead.** Those attestations were
-signed while this repository belonged to a personal account named `vericto`, since
-renamed `vericto-admin`. GitHub indexes an attestation under the account that signed
-it, so `--repo` and `--owner` no longer find them; the signatures themselves are
-unaffected. Fetch the bundle from that account and verify it against the repository
-path the signing certificate records, which is the one from before the move:
-
-```bash
-digest=sha256:...   # index digest for provenance, from `docker buildx imagetools inspect`
-gh api "users/vericto-admin/attestations/$digest" --jq '.attestations[].bundle' > bundle.jsonl
-gh attestation verify "oci://ghcr.io/vericto/vericto-proxy@$digest" \
-  --bundle bundle.jsonl --repo vericto/vericto-proxy
-```
-
-The same two commands verify the SBOM (platform digest, plus
-`--predicate-type https://spdx.dev/Document/v2.3`) and the release binaries (the
-file path in place of the `oci://` reference).
+Releases up to and including 5.2.0 need an offline check instead: their
+attestations are valid but indexed under the account that signed them, before
+this repository moved. That command, the SBOM, the release archives and what
+ships inside the image are in
+[docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md).
 
 The runtime base is [Chainguard `glibc-dynamic`](https://images.chainguard.dev/directory/image/glibc-dynamic/overview)
 (4.15.2 and later; `debian:bookworm-slim` before): glibc, libgcc and the CA bundle,
@@ -536,6 +514,11 @@ Wire-protocol, TLS, telemetry and deployment fixes belong here; rules and
 parser changes belong in [vericto-engine](https://github.com/vericto/engine).
 See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
+The reference pages behind each section above are in
+[docs/](docs/README.md), which lists what each one answers.
+
+---
+
 ## License
 
 Copyright 2026 Vericto S.A.S. and contributors.
@@ -553,18 +536,9 @@ Apache-2.0 grant. Versions 4.13.0 and earlier remain under Elastic License 2.0.
 See also [NOTICE](NOTICE), [TRADEMARKS.md](TRADEMARKS.md) and
 [CONTRIBUTING.md](CONTRIBUTING.md).
 
-The Docker image carries `LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES` (the
-licenses of dependencies compiled into the binary) and `RUNTIME_BASE_LICENSES`
-(the pinned base-image packages and their license texts) in
-`/usr/share/doc/vericto-proxy/`. Package SPDX documents remain under
-`/var/lib/db/sbom`, and the image label is
-`org.opencontainers.image.licenses=AGPL-3.0-only`. Each native release archive
-(5.0.1 and later) carries `LICENSE`, `NOTICE` and `THIRD_PARTY_LICENSES` next to
-the binary. To read the image's copy:
-
-```bash
-# The image has no shell or `cat` (4.15.2 and later), so copy the file out:
-id=$(docker create ghcr.io/vericto/proxy:latest)
-docker cp "$id":/usr/share/doc/vericto-proxy/THIRD_PARTY_LICENSES - | tar -xO
-docker rm "$id" >/dev/null
-```
+The image label is `org.opencontainers.image.licenses=AGPL-3.0-only`. The image
+and every release archive ship the license texts of what is compiled into them —
+`LICENSE`, `NOTICE`, `THIRD_PARTY_LICENSES` and, in the image,
+`RUNTIME_BASE_LICENSES` for the pinned base-image packages. Where they live, and
+how to read them out of an image that has no shell, is in
+[docs/SUPPLY_CHAIN.md](docs/SUPPLY_CHAIN.md#what-ships-inside).

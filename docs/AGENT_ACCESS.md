@@ -23,6 +23,8 @@ and a policy for that user.
 | Denied, policy `enforce` | Never reaches the database: `ErrorResponse`, SQLSTATE 42501, `[VERICTO-087]` and what was denied | Never reaches the database: `ERR_Packet`, ERROR 1142 |
 | Denied, policy `observe` | Forwarded as sent, recorded as FLAGGED | Same |
 
+## How a statement is checked
+
 - **Every reference counts**, not only what the query returns: `WHERE`, `JOIN`,
   `GROUP BY`, `ORDER BY`, subqueries, CTEs, `RETURNING`. `*` needs every column of
   the table granted. A write needs `read_write` on its target; DDL is always denied.
@@ -30,6 +32,8 @@ and a policy for that user.
   unless listed. Both protocols of each database are covered: a Postgres simple
   `Query` and the extended protocol's `Parse` (the sequence is then discarded up to
   `Sync`), MySQL `COM_QUERY` and `COM_STMT_PREPARE`.
+## Identity is fixed for the session
+
 - **The identity cannot be changed from inside the session.** Under a policy,
   `SET ROLE`, `SET SESSION AUTHORIZATION`, `SET search_path`, `set_config('role', …)`
   and `USE` are denied by the engine, and so are the protocol commands that do the
@@ -41,6 +45,8 @@ and a policy for that user.
   `options`, e.g. `PGOPTIONS='-c search_path=…'`) are evaluated as the `SET` they
   are: under an enforced policy the connection is refused with 42501 before it
   reaches the database; under `observe` it is flagged.
+## Name resolution
+
 - **Unqualified names resolve to the default schema** (vericto-engine 3.8.1). An
   entry without a schema is the table in the default schema only; a table of the
   same name in another schema needs an entry naming it. The default is the
@@ -51,6 +57,8 @@ and a policy for that user.
   qualified with it (Prisma's `` `db`.`User` ``) matches entries without a schema.
   Postgres names compare as Postgres does (quoted names exactly, unquoted ones
   folded to lower case); MySQL table and database names compare exactly.
+## Writes, locks and policy changes
+
 - **Writes and locks.** `DELETE` needs a `read_write` entry for the table, whatever
   its column list, and is reported as the table. `SELECT … FOR UPDATE` /
   `FOR SHARE` need `read_write` on each locked table.
@@ -62,16 +70,22 @@ and a policy for that user.
   time zone, timeouts, Rails' `sql_mode` setup) are allowed; other `SET` statements
   are denied under a policy. Under `enforce`, a query the engine cannot parse is
   blocked.
+## Sensitive columns and monitor mode
+
 - **With sensitive columns:** a `block` tag still wins; a column that is allowed and
   tagged `mask` comes back masked; a column that is not allowed is denied whether or
   not it is tagged.
 - `monitor_mode` turns a would-be block into a flag, as for every rule.
+
+## Telemetry
 
 Every event carries the session's `db_user`; under a policy also its mode
 (`access_policy_mode`) and what was denied (`access_denied`: schema, table, column
 and whether it needed read, write or ddl). Names only: in sanitized telemetry mode,
 a MySQL name the query did not spell as an identifier (a `"…"` string the engine
 also reads as a possible column) is reported as `?`.
+
+## Known limits
 
 Known limits come from the engine, which works from the SQL alone: a view or
 function over a table is not resolved to it (grant the view itself), and an

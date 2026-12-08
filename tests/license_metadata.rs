@@ -102,3 +102,80 @@ fn image_and_dependency_notices_use_the_same_license() {
     ));
     assert!(notice.contains("The contents of this NOTICE file are informational"));
 }
+
+/// Every version string a reader is meant to paste: the image tags, the
+/// installer URL and the shell variable in the verify snippet. There are nine of
+/// them today, which is nine chances to publish a release whose README sends
+/// people to an archive or a tag that does not exist; the assertion above only
+/// covered the first `vericto-proxy:<version>` it found.
+fn pasted_versions(readme: &str) -> Vec<(&'static str, String)> {
+    const PREFIXES: [&str; 4] = [
+        "vericto/vericto-proxy:",
+        "ghcr.io/vericto/proxy:",
+        "releases/download/v",
+        "v=",
+    ];
+    let mut found = Vec::new();
+    for prefix in PREFIXES {
+        let mut rest = readme;
+        while let Some(at) = rest.find(prefix) {
+            let tail = &rest[at + prefix.len()..];
+            let version: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            // `<version>`, `latest` and `v$v` are deliberate placeholders.
+            if version.split('.').count() == 3 && !version.ends_with('.') {
+                found.push((prefix, version));
+            }
+            rest = tail;
+        }
+    }
+    found
+}
+
+#[test]
+fn every_version_the_readme_tells_you_to_pull_is_this_one() {
+    let version = env!("CARGO_PKG_VERSION");
+
+    // The reference pages carry pasteable commands too, so they drift the same way.
+    let mut pages = vec![("README.md".to_string(), root("README.md"))];
+    let docs = format!("{}/docs", env!("CARGO_MANIFEST_DIR"));
+    for entry in fs::read_dir(&docs).expect("docs/ is part of this repository") {
+        let path = entry.expect("readable directory entry").path();
+        if path.extension().is_some_and(|ext| ext == "md") {
+            let name = format!("docs/{}", path.file_name().unwrap().to_string_lossy());
+            pages.push((name, fs::read_to_string(&path).expect("readable page")));
+        }
+    }
+
+    let mut stale = Vec::new();
+    let mut in_readme = Vec::new();
+    for (name, text) in &pages {
+        for (prefix, found) in pasted_versions(text) {
+            if name == "README.md" {
+                in_readme.push(prefix);
+            }
+            if found != version {
+                stale.push(format!("{name}: {prefix}{found}"));
+            }
+        }
+    }
+
+    for prefix in [
+        "vericto/vericto-proxy:",
+        "ghcr.io/vericto/proxy:",
+        "releases/download/v",
+        "v=",
+    ] {
+        assert!(
+            in_readme.contains(&prefix),
+            "no pasteable version found after {prefix:?} in the README: it changed shape, so update this test rather than lose the check"
+        );
+    }
+
+    assert!(
+        stale.is_empty(),
+        "these still point at another version, and this crate is {version}: {stale:?}"
+    );
+}
