@@ -1638,3 +1638,58 @@ async fn the_kill_switch_refuses_a_statement_whose_time_free_verdict_is_reused()
     cfg.kill_switch.store(None);
     execute_ok(&mut s, "named", None).await;
 }
+
+/// The README's "Try it with Docker" demo, statement for statement, and with it
+/// the recording of that demo in `assets/proxy-demo.gif`. The two `DELETE`s they
+/// print as refused are refused here with the same SQLSTATE and rule code and
+/// never reach the database; the filtered `DELETE` and the closing `SELECT` they
+/// print as succeeding are forwarded. `VERICTO-003` was asserted nowhere else, so
+/// the always-true case the demo leans on — the first thing a reader tries — could
+/// have changed without either of them noticing.
+#[tokio::test]
+async fn the_readme_demo_is_what_the_proxy_does() {
+    let (mut s, mut pg) = flag_off_session().await;
+
+    for (sql, rule) in [
+        ("DELETE FROM users", "VERICTO-001"),
+        ("DELETE FROM users WHERE 1=1", "VERICTO-003"),
+    ] {
+        s.write_all(&pg_query(sql)).await.unwrap();
+        s.flush().await.unwrap();
+        let e = read_pg(&mut s).await;
+        assert_eq!(e.tag, b'E', "{sql}");
+        let (sqlstate, message) = pg_error(&e.body);
+        assert_eq!(sqlstate, "42501", "{sql}");
+        assert!(message.contains(rule), "{sql}: {message}");
+        assert_eq!(read_pg(&mut s).await.tag, b'Z', "{sql}");
+        while let Ok(reached) = pg.statements.try_recv() {
+            assert_ne!(
+                reached, sql,
+                "a refused statement never reaches the database"
+            );
+        }
+    }
+
+    for sql in [
+        "DELETE FROM users WHERE id = 42",
+        "SELECT id, email FROM users",
+    ] {
+        s.write_all(&pg_query(sql)).await.unwrap();
+        s.flush().await.unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            match timeout(pg.statements.recv()).await {
+                Some(statement) if statement == sql => {
+                    seen.push(statement);
+                    break;
+                }
+                Some(statement) => seen.push(statement),
+                None => break,
+            }
+        }
+        assert!(
+            seen.iter().any(|statement| statement == sql),
+            "{sql} reaches the database, saw {seen:?}"
+        );
+    }
+}

@@ -8,6 +8,8 @@
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](https://www.rust-lang.org)
 [![Docker Hub](https://img.shields.io/docker/v/vericto/vericto-proxy?sort=semver&label=docker%20hub)](https://hub.docker.com/r/vericto/vericto-proxy)
 
+![psql sending four statements through the proxy to a PostgreSQL database: DELETE FROM users with no WHERE is blocked as VERICTO-001 with a suggested rewrite, the same DELETE with WHERE 1=1 is blocked as VERICTO-003 for an always-true condition, DELETE FROM users WHERE id = 42 is forwarded and reports DELETE 1, and the closing SELECT returns the row that was never deleted](assets/proxy-demo.gif)
+
 AI agents, scripts and people all run SQL against production with real credentials.
 Nobody reads each statement before it runs, and a database role decides what a user
 may touch, not whether this particular statement should run. One `DELETE` without a
@@ -71,6 +73,7 @@ docker run --rm --network vericto-demo postgres:17 \
   -c "CREATE TABLE users (id int PRIMARY KEY, email text)" \
   -c "INSERT INTO users VALUES (1, 'ana@example.com'), (42, 'bo@example.com')" \
   -c "DELETE FROM users" \
+  -c "DELETE FROM users WHERE 1=1" \
   -c "DELETE FROM users WHERE id = 42" \
   -c "SELECT id, email FROM users"
 ```
@@ -78,13 +81,16 @@ docker run --rm --network vericto-demo postgres:17 \
 The image comes from Docker Hub; `ghcr.io/vericto/proxy:5.2.1` serves the
 same digest (see [Docker](#docker)).
 
-The `DELETE` without a `WHERE` never reaches the database; the one with a `WHERE`
-does:
+The `DELETE` without a `WHERE` never reaches the database. Neither does the usual
+way around that, `WHERE 1=1`: the condition is read, not matched as a string, so a
+filter that excludes nothing is treated as no filter. The `DELETE` that names a row
+goes through:
 
 ```text
 CREATE TABLE
 INSERT 0 2
 ERROR:  Vericto blocked this query [VERICTO-001] — AST node: DeleteStmt > WhereClause = NULL. Suggestion: DELETE FROM users WHERE id = $1
+ERROR:  Vericto blocked this query [VERICTO-003] — AST node: DeleteStmt > WhereClause = ALWAYS_TRUE. Suggestion: DELETE FROM users WHERE id = $1
 DELETE 1
  id |      email
 ----+-----------------
