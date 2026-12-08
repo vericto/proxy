@@ -25,9 +25,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   check stopped starting here too, and because a required check that never
   reports leaves a pull request waiting rather than failing, it went unnoticed
   for days.
+- **The architecture diagram from vericto.com, in "Architecture position".** The
+  ASCII sketch it joins showed one path, an application pointing its
+  `DATABASE_URL` at the proxy, and left out the agent over MCP entirely — the
+  path with its own 810-line reference. The section now also says which parts of
+  that picture are *not* this proxy: it speaks PostgreSQL and MySQL/MariaDB, and
+  the other four dialects are reachable only through tools that advise rather
+  than enforce. `assets/architecture-capture.js` regenerates the image from the
+  page, so the README cannot drift from what the product says.
+- `docs/README.md`, an index of the reference pages: one line each on what it
+  answers, and a note that rules and parser behaviour live in the engine instead.
+- `license_metadata::every_version_the_readme_tells_you_to_pull_is_this_one`,
+  which asserts that every pasteable version string in the README and in
+  `docs/` — the image tags, the installer URL, the verify snippet — equals the
+  crate version. The existing check looked at the first `vericto-proxy:<version>`
+  only, so a release could leave the installer URL pointing at an archive that
+  does not exist.
+
+### Changed
+
+- **The README no longer carries its own changelog.** "Bounded reads (4.17.0)",
+  "Kill switch (4.18.0)" and "`vericto-proxy mcp` (4.21.0)" describe what the
+  proxy does now, so the release numbers are gone from them; the versions that
+  stayed are the ones where behaviour still differs for someone running an older
+  image, such as the `1001` to `65532` user change and where attestations are
+  indexed.
+- **Two reference pages moved out of the README**, which went from 587 lines to
+  527 without losing a sentence:
+  - `docs/POSTGRES_WIRE.md` holds the protocol mechanics that were a
+    seventeen-line paragraph inside "What it blocks": response ordering in a
+    pipeline, when a prepared statement is checked again,
+    `VERICTO-PREPARED-STALE`, the two cases that close the session, and how MySQL
+    differs. "What it blocks" is about which statements are refused.
+  - `docs/SUPPLY_CHAIN.md` holds provenance and SBOM verification, the offline
+    check for releases up to 5.2.0, and the license texts that ship inside the
+    image and the archives. The README keeps the one command most readers need.
+- `docs/AGENT_ACCESS.md` and `docs/SENSITIVE_COLUMNS.md` are split into sections.
+  They were 118 and 72 lines under one heading each, so nothing could be linked
+  to: a support answer or a README line had to point at the whole page.
 
 ### Security
 
+- **Runtime base image moved to `chainguard/glibc-dynamic` digest `4f076ea9`**,
+  which carries glibc `2.44-r32`. The released 5.2.1 image was built on
+  `eaa0c377` (glibc `2.44-r26`) and is flagged for CVE-2026-124024, whose
+  advisory of 2026-12-02 requires `2.44-r30` or newer. A release is needed for
+  this to reach the running proxies: task definitions pin the image by digest, so
+  nothing moves until a new image is published. (The digest bump itself arrived
+  in #131 without a changelog entry; this is that record.)
 - **`serde_json` 1.0.154 to 1.0.157**, which clears RUSTSEC-2026-0650 and
   RUSTSEC-2026-0649. Both were failing `cargo-deny` on every open pull request.
   Of the two, **0650 is the one that reaches this code**: parsing a `Value` from

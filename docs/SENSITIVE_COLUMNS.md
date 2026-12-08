@@ -11,6 +11,8 @@ several tagged columns the strictest wins (`block` > `mask` > `flag`). A column 
 is a projection: what the query returns, or copies into another table. A column used
 only in `WHERE`, `JOIN`, `GROUP BY` or `ORDER BY` is not a read.
 
+## What each policy does on the wire
+
 **The proxy enforces.** Unlike the Validation API or the CLI, which only advise,
 what the proxy decides is what the database receives:
 
@@ -20,7 +22,7 @@ what the proxy decides is what the database receives:
 | `flag`  | Forwarded as sent, recorded as FLAGGED | Same |
 | `mask`  | The proxy forwards a **rewritten** query in which the column is masked (`full`, `last4`, `email` or `hash`) under its own name, and never the original. The client receives masked values. | Same: the proxy forwards the rewritten query in the same `COM_QUERY` or `COM_STMT_PREPARE`, and never the original. |
 
-What holds under `mask`:
+## What holds under `mask`
 
 - Both protocols of each database are rewritten. Postgres: a simple `Query` and the
   extended protocol's `Parse`; on a `Parse` the statement name and the parameter types
@@ -53,6 +55,8 @@ What holds under `mask`:
 - `monitor_mode` never changes what runs: a would-be block or mask is forwarded as sent
   and recorded, as for every other rule.
 
+## Parse errors
+
 With any `block` or `mask` tag configured, a query the engine cannot parse is
 **blocked**, whatever the workspace's parse-error policy says: a query that cannot be
 read cannot be shown not to read the column. With no tags, or only `flag` tags,
@@ -61,11 +65,15 @@ syntax the parser cannot read; the proxy logs one warning per upstream when it
 connects to one: see
 [SQL parser version and database version](CONFIGURATION.md#sql-parser-version-and-database-version).
 
+## Telemetry
+
 Every read of a tagged column is reported with rule code `VERICTO-085`, the tagged
 columns it touched and, for a mask, the rewritten query next to the original (both
 sanitized in sanitized telemetry mode: Postgres text with libpg_query, MySQL text with
 the MySQL lexer, every literal and comment replaced). The two share the per-event query budget, so a
 masked event is no larger than any other.
+
+## Known limits
 
 Known limits come from the engine, which works from the SQL alone: a view, function or
 partition over a tagged table is not covered unless it is tagged too. See the
