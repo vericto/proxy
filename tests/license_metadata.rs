@@ -179,3 +179,34 @@ fn every_version_the_readme_tells_you_to_pull_is_this_one() {
         "these still point at another version, and this crate is {version}: {stale:?}"
     );
 }
+
+/// The runtime notices the image ships must name the base image it was built
+/// on. `Dockerfile` pins the base by digest and copies this file in as
+/// `RUNTIME_BASE_LICENSES`, so when a Dependabot bump moves the digest and
+/// leaves the notices behind, the image documents a base it is not running —
+/// which is how 5.2.2 nearly shipped notices for `cb7aa468`, two glibc
+/// revisions old and the one CVE-2026-124024 applies to.
+#[test]
+fn the_runtime_notices_name_the_base_image_that_is_pinned() {
+    fn digest(text: &str, file: &str) -> String {
+        let at = text
+            .find("glibc-dynamic:latest@sha256:")
+            .unwrap_or_else(|| panic!("{file} no longer pins chainguard/glibc-dynamic by digest"));
+        text[at..]
+            .chars()
+            .skip("glibc-dynamic:latest@sha256:".len())
+            .take_while(|c| c.is_ascii_hexdigit())
+            .collect()
+    }
+
+    let pinned = digest(&root("Dockerfile"), "Dockerfile");
+    assert_eq!(pinned.len(), 64, "a sha256 digest is 64 hex characters");
+
+    for file in ["Dockerfile.local", "third-party/runtime-base.txt"] {
+        assert_eq!(
+            digest(&root(file), file),
+            pinned,
+            "{file} names a different base image than Dockerfile"
+        );
+    }
+}

@@ -28,7 +28,7 @@ GNU Affero General Public License v3.0 only (AGPL-3.0-only)
 
 Used by:
   - vericto-engine 5.1.0
-  - vericto-proxy 5.2.1
+  - vericto-proxy 5.2.2
 
 GNU AFFERO GENERAL PUBLIC LICENSE
 Version 3, 19 November 2007
@@ -5046,9 +5046,9 @@ Used by:
   - rtoolbox 0.0.6
   - rustversion 1.0.23
   - ryu 1.0.23
-  - serde 1.0.229
-  - serde_core 1.0.229
-  - serde_derive 1.0.229
+  - serde 1.0.230
+  - serde_core 1.0.230
+  - serde_derive 1.0.230
   - serde_json 1.0.157
   - serde_norway 0.9.42
   - serde_urlencoded 0.7.1

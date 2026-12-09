@@ -25,7 +25,7 @@ A clear description of what went wrong, and what you expected instead.
 Driver or ORM and its version (for example `psycopg 3.2`, `pgx v5`, `mysql2 3.11`).
 
 **Proxy**
-- Version or image tag (for example `ghcr.io/vericto/proxy:5.2.1`):
+- Version or image tag (for example `ghcr.io/vericto/proxy:5.2.2`):
 - Deployment (Docker, Kubernetes, ECS, binary):
 - Configuration: the `UPSTREAM_*`, `PROXY_*` and `VERICTO_*` variables you set.
   Remove API keys, passwords and certificates before pasting.

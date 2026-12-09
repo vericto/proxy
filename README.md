@@ -65,7 +65,7 @@ docker network create vericto-demo
 docker run -d --name vericto-demo-db --network vericto-demo \
   -e POSTGRES_PASSWORD=demo postgres:17
 docker run -d --name vericto-demo-proxy --network vericto-demo \
-  -e UPSTREAM_HOST=vericto-demo-db vericto/vericto-proxy:5.2.1
+  -e UPSTREAM_HOST=vericto-demo-db vericto/vericto-proxy:5.2.2
 until docker exec vericto-demo-db pg_isready -q -h localhost -U postgres; do sleep 1; done
 
 docker run --rm --network vericto-demo postgres:17 \
@@ -78,7 +78,7 @@ docker run --rm --network vericto-demo postgres:17 \
   -c "SELECT id, email FROM users"
 ```
 
-The image comes from Docker Hub; `ghcr.io/vericto/proxy:5.2.1` serves the
+The image comes from Docker Hub; `ghcr.io/vericto/proxy:5.2.2` serves the
 same digest (see [Docker](#docker)).
 
 The `DELETE` without a `WHERE` never reaches the database. Neither does the usual
@@ -146,7 +146,7 @@ default), adding that directory to `PATH` in your shell profile if needed:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -LsSf \
-  https://github.com/vericto/proxy/releases/download/v5.2.1/vericto-proxy-installer.sh | sh
+  https://github.com/vericto/proxy/releases/download/v5.2.2/vericto-proxy-installer.sh | sh
 vericto-proxy mcp --version
 ```
 
@@ -156,7 +156,7 @@ GitHub Actions) that ties it to this repository, the release workflow and the
 commit:
 
 ```bash
-v=5.2.1 t=x86_64-unknown-linux-gnu
+v=5.2.2 t=x86_64-unknown-linux-gnu
 base=https://github.com/vericto/proxy/releases/download/v$v
 curl -fL -O "$base/vericto-proxy-$t.tar.xz" -O "$base/vericto-proxy-$t.tar.xz.sha256"
 shasum -a 256 -c "vericto-proxy-$t.tar.xz.sha256"
@@ -319,7 +319,7 @@ built-in ruleset (the rules the TCP proxy runs standalone) and reports nothing:
 claude mcp add vericto-db -- \
   docker run -i --rm --user "$(id -u):$(id -g)" \
     -v ~/.config/vericto/shop.url:/run/secrets/db.url:ro \
-    vericto/vericto-proxy:5.2.1 /usr/local/bin/vericto-proxy mcp --database-url-file /run/secrets/db.url
+    vericto/vericto-proxy:5.2.2 /usr/local/bin/vericto-proxy mcp --database-url-file /run/secrets/db.url
 ```
 
 Without Docker, with the [native binary](#install-the-native-binary):
@@ -435,17 +435,17 @@ digest under the same tags (`<version>`, `<major>.<minor>`, `<major>` and
 ```bash
 # Postgres. On Linux, add --add-host=host.docker.internal:host-gateway
 docker run --rm -e UPSTREAM_HOST=host.docker.internal -p 5433:5433 \
-  vericto/vericto-proxy:5.2.1
+  vericto/vericto-proxy:5.2.2
 
 # MySQL
 docker run --rm \
   -e VERICTO_WIRE_PROTOCOL=mysql \
   -e UPSTREAM_HOST=host.docker.internal \
   -p 3307:3307 \
-  vericto/vericto-proxy:5.2.1
+  vericto/vericto-proxy:5.2.2
 
 # The same image from GHCR
-docker pull ghcr.io/vericto/proxy:5.2.1
+docker pull ghcr.io/vericto/proxy:5.2.2
 ```
 
 Images carry a build provenance attestation and a signed SPDX SBOM. Verify one
@@ -481,7 +481,7 @@ With Docker Compose:
 
 ```yaml
 proxy:
-  image: ${VERICTO_PROXY_IMAGE:-vericto/vericto-proxy:5.2.1}
+  image: ${VERICTO_PROXY_IMAGE:-vericto/vericto-proxy:5.2.2}
   ports:
     - "5433:5433"
   environment:
