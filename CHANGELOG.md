@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.2.2] - 2026-12-08
+
+**The release that carries the security fixes to the running proxies.** The
+glibc base image for CVE-2026-124024 and `serde_json` for RUSTSEC-2026-0650 are
+already on `main`, but task definitions pin the image by digest, so nothing
+moves until a new image is published. Patch release: the base image, two
+dependencies, documentation and CI; no change to the proxy itself.
+
 ### Added
 
 - **A recording of the README's own Docker demo, under the title.** It drives the
@@ -66,6 +74,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **The runtime licence notices named the wrong base image.** `Dockerfile`
+  copies `third-party/runtime-base.txt` into the image as
+  `RUNTIME_BASE_LICENSES`, and that file still documented digest `cb7aa468`
+  with glibc `2.44-r16` while the image is built on `4f076ea9` with
+  `2.44-r32` — so this release would have shipped notices for the base that
+  CVE-2026-124024 applies to. The file now lists the packages read out of the
+  pinned image itself, and
+  `license_metadata::the_runtime_notices_name_the_base_image_that_is_pinned`
+  fails when the two drift again; nothing checked it before.
 - **Runtime base image moved to `chainguard/glibc-dynamic` digest `4f076ea9`**,
   which carries glibc `2.44-r32`. The released 5.2.1 image was built on
   `eaa0c377` (glibc `2.44-r26`) and is flagged for CVE-2026-124024, whose
@@ -3488,7 +3505,8 @@ the service now targets the rebranded engine.
 - Optional control-plane link: ruleset hot-sync and telemetry reporting.
 - `/health` and `/metrics` (p50/p99 latency) endpoints.
 
-[Unreleased]: https://github.com/vericto/proxy/compare/v5.2.1...HEAD
+[Unreleased]: https://github.com/vericto/proxy/compare/v5.2.2...HEAD
+[5.2.2]: https://github.com/vericto/proxy/compare/v5.2.1...v5.2.2
 [5.2.1]: https://github.com/vericto/proxy/compare/v5.2.0...v5.2.1
 [5.2.0]: https://github.com/vericto/vericto-proxy/compare/v5.1.0...v5.2.0
 [5.1.0]: https://github.com/vericto/vericto-proxy/compare/v5.0.2...v5.1.0
