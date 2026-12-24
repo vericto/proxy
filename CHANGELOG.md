@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.2.3] - 2026-12-24
+
+**The release that clears the glibc advisories from the running proxies.** The
+5.2.2 image is built on glibc `2.44-r32`, which four advisories published since
+then apply to. Patch release: the base image and its notices, nothing else. As in
+5.2.2, a release is what makes it reach production — task definitions pin the
+image by digest, so `main` moving changes nothing until a new image is published.
+
+### Security
+
+- **Runtime base image moved to `chainguard/glibc-dynamic` digest `8d154854`**,
+  which carries glibc `2.44-r39`. The released 5.2.2 image is built on
+  `4f076ea9` (glibc `2.44-r32`) and is flagged for **CVE-2026-146838**,
+  **CVE-2026-136270** and **CVE-2026-146837** (High) and **CVE-2026-145112**
+  (Low), on `x86_64` and `aarch64` alike; the three High ones are fixed in
+  `2.44-r34` and `2.44-r38`. Grype reports the new digest clean on both
+  platforms.
+- **The open Dependabot bump would not have been enough.** #136 proposes digest
+  `919b768a`, which carries glibc `2.44-r33` — one revision up, and still inside
+  the range of all four advisories, which need `r38`. Taking the digest that
+  `latest` resolves to today instead is what actually clears them, so this
+  supersedes #136. It also unblocks #138, whose only failing check is the Grype
+  image scan: the scan fails on the base image's glibc, not on anything that pull
+  request changes.
+- **`third-party/runtime-base.txt` is updated with the digest and the package
+  versions.** Dependabot touches `Dockerfile` and `Dockerfile.local` but not the
+  notices, so `license_metadata::the_runtime_notices_name_the_base_image_that_is_pinned`
+  failed on #136 for ten days — which is the whole reason the fix sat unmerged
+  while the advisories stayed open. Everything else in the file is unchanged:
+  `wolfi-baselayout 20230201-r31`, `ca-certificates-bundle 20261118-r0` and
+  `libgcc`/`libstdc++ 16.2.0-r5`, with the same licence set.
+
 ## [5.2.2] - 2026-12-08
 
 **The release that carries the security fixes to the running proxies.** The
@@ -3505,7 +3537,8 @@ the service now targets the rebranded engine.
 - Optional control-plane link: ruleset hot-sync and telemetry reporting.
 - `/health` and `/metrics` (p50/p99 latency) endpoints.
 
-[Unreleased]: https://github.com/vericto/proxy/compare/v5.2.2...HEAD
+[Unreleased]: https://github.com/vericto/proxy/compare/v5.2.3...HEAD
+[5.2.3]: https://github.com/vericto/proxy/compare/v5.2.2...v5.2.3
 [5.2.2]: https://github.com/vericto/proxy/compare/v5.2.1...v5.2.2
 [5.2.1]: https://github.com/vericto/proxy/compare/v5.2.0...v5.2.1
 [5.2.0]: https://github.com/vericto/vericto-proxy/compare/v5.1.0...v5.2.0
