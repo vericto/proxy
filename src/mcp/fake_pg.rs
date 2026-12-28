@@ -511,6 +511,8 @@ pub fn runtime(
         local_tokens: Vec::new(),
         session_id: "test-session".to_string(),
         role_check: Default::default(),
+        // No approval client: these tests never reach a tier above `read`.
+        approvals: None,
     };
     (Arc::new(rt), queue)
 }

@@ -30,11 +30,13 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
+use crate::mcp::approvals;
 use crate::mcp::classify::{self, Class, Tier, Unclassifiable};
 use crate::mcp::config::Limits;
 use crate::mcp::db::BeginError;
 use crate::mcp::errors;
 use crate::mcp::identity::sha256_hex;
+use crate::mcp::impact::{self, Bound, Impact};
 use crate::mcp::next_steps::{
     self, DeniedName, ExecuteContext, ExecuteVerdict, InvalidReason, Layer, Outcome, Unavailable,
     VerdictFacts,
@@ -71,6 +73,12 @@ pub struct Input {
     pub timeout_ms: u32,
     pub tier: Option<Tier>,
     pub ticket: Option<String>,
+    /// §9.6: the approval a person gave for these exact bytes. `None` on every
+    /// read, and on every call while the write gate (§9.11) is shut. Read by
+    /// the §9.7 executor, the next part of phase 1; parsed here already so the
+    /// argument's validation and its refusal live in one place.
+    #[allow(dead_code)]
+    pub approval_id: Option<String>,
 }
 
 /// Why the input cannot be run as sent.
@@ -166,11 +174,14 @@ fn placeholder_error(placeholders: &[i32], params: usize) -> Option<InputError> 
 /// `tests/mcp-contract/execute-sql-input.json` accepts and refuses, plus the
 /// checks that are outcomes (NUL byte, size). `database` and
 /// `idempotency_key` are accepted and ignored (one database; reads need no
-/// key); `approval_id` is refused (there is nothing above read to approve).
+/// key). `approval_id` is taken only when `tiers_above_read` says a tier above
+/// `read` can run; with the write gate shut (§9.11) it is still refused, because
+/// there is nothing to approve.
 pub fn parse_input(
     args: &Value,
     limits: &Limits,
     max_query_bytes: usize,
+    tiers_above_read: bool,
 ) -> Result<Input, InputError> {
     let obj = args
         .as_object()
@@ -281,12 +292,35 @@ pub fn parse_input(
             "idempotency_key must be 1 to 200 characters",
         ));
     }
-    if obj.get("approval_id").is_some_and(|v| !v.is_null()) {
-        return Err(arg_error(
-            "approval_id",
-            "approval_id is for statements above read, which are not enabled; leave it out",
-        ));
-    }
+    // §9.6: the id a person's approval produced, sent back with the SAME sql,
+    // params and tier. It is accepted only where a tier above `read` can run at
+    // all — with the write gate shut (§9.11) there is nothing to approve, and
+    // taking the argument anyway would let an agent believe it had asked for
+    // something. The value is opaque here: the control plane owns it, and this
+    // only checks it is a plausible id rather than a sentence.
+    let approval_id = match obj.get("approval_id") {
+        None | Some(Value::Null) => None,
+        _ if !tiers_above_read => {
+            return Err(arg_error(
+                "approval_id",
+                "approval_id is for statements above read, which are not enabled; leave it out",
+            ));
+        }
+        Some(Value::String(id))
+            if !id.is_empty()
+                && id.chars().count() <= 64
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+        {
+            Some(id.clone())
+        }
+        Some(Value::String(_)) => {
+            return Err(arg_error(
+                "approval_id",
+                "approval_id must be 1 to 64 characters, letters, digits and hyphens only",
+            ));
+        }
+        Some(_) => return Err(arg_error("approval_id", "approval_id must be a string")),
+    };
     let ticket = match obj.get("ticket") {
         None | Some(Value::Null) => None,
         Some(Value::String(t))
@@ -309,6 +343,7 @@ pub fn parse_input(
         timeout_ms,
         tier,
         ticket,
+        approval_id,
     })
 }
 
@@ -437,6 +472,8 @@ pub fn verdict(decision: &TcpDecision) -> Verdict {
 
 /// The answer being built: every field of the open output schema
 /// (execute-sql-output.json), with the defaults of a call that ran nothing.
+/// Clonable so a branch that may answer several ways keeps one base.
+#[derive(Clone)]
 struct Answer {
     s: Map<String, Value>,
     lines: Vec<String>,
@@ -543,7 +580,7 @@ fn ctx<'a>(
 /// `execute_sql`.
 pub async fn execute_sql(rt: &Arc<Runtime>, caller: &Caller, args: &Value) -> ToolOutput {
     let limits = rt.limits();
-    let input = match parse_input(args, &limits, rt.cfg.max_query_bytes) {
+    let input = match parse_input(args, &limits, rt.cfg.max_query_bytes, rt.tiers_above_read()) {
         Ok(i) => i,
         Err(e) => {
             let raw = args.get("sql").and_then(Value::as_str).unwrap_or("");
@@ -886,6 +923,18 @@ pub async fn execute_once(rt: &Arc<Runtime>, caller: &Caller, input: Input) -> T
                 .finish(&v, event_id);
         }
         Class::Tier(t) if *t != Tier::Read => {
+            // The tiers above `read` run only through an approval (§9.6): the
+            // grant for these exact bytes is spent first, and the statement
+            // runs only if it was there. Everything else — no request yet, a
+            // person still deciding, a refusal, a control plane that cannot be
+            // reached — ends without the statement running.
+            if let Some(path) = approval_path(rt, caller) {
+                let limits = rt.limits();
+                return through_approval(
+                    rt, caller, &path, base, &c, *t, cl, &sql, &vd, &limits, &emit,
+                )
+                .await;
+            }
             // Linked, the database's tier switch is off (Gate W); air-gapped,
             // this process allows read only.
             let layer = if rt.linked {
@@ -1194,6 +1243,506 @@ fn tier_refused(
         .finish(&v, event_id)
 }
 
+/// What a statement above `read` needs before it can be asked about: a client
+/// to ask, the database it belongs to, and the identity the approval is bound
+/// to. Missing any of the three, there is no approval path and the tier is
+/// refused as before.
+struct ApprovalPath {
+    client: approvals::Client,
+    database_id: String,
+    identity: approvals::Identity,
+}
+
+/// The agent's identity (§9.6), never this process's. Over Streamable HTTP the
+/// agent presents its own key, which the control plane knows by id. Over stdio
+/// there is one agent and one database user, and the user is what the control
+/// plane can check: the proxy's own key is the credential, not the identity.
+fn approval_path(rt: &Arc<Runtime>, caller: &Caller) -> Option<ApprovalPath> {
+    if !rt.tiers_above_read() {
+        return None;
+    }
+    let client = rt.approvals.clone()?;
+    let database_id = rt.database_id.clone()?;
+    let identity = match caller.identity.as_ref().and_then(|i| i.key_id.clone()) {
+        Some(key_id) => approvals::Identity {
+            kind: "api_key",
+            value: key_id,
+        },
+        None => approvals::Identity {
+            kind: "db_user",
+            value: rt.cfg.database.user.clone(),
+        },
+    };
+    Some(ApprovalPath {
+        client,
+        database_id,
+        identity,
+    })
+}
+
+/// §9.6 and §9.7 for one statement above `read`.
+///
+/// The grant is spent before anything runs, and the control plane — not this
+/// process — decides whether there is one: every answer but `consumed` ends
+/// here without the statement running. `none` (nobody has been asked yet) is
+/// the one that goes on to measure the impact in a rolled-back preview and
+/// open the request with it, so the approver sees what they are approving.
+#[allow(clippy::too_many_arguments)]
+async fn through_approval(
+    rt: &Arc<Runtime>,
+    caller: &Caller,
+    path: &ApprovalPath,
+    base: Answer,
+    c: &ExecuteContext<'_>,
+    tier: Tier,
+    cl: &classify::Classified,
+    sql: &Arc<str>,
+    vd: &Verdict,
+    limits: &Limits,
+    emit: &impl Fn(&str, &dyn Fn(&mut TelemetryEvent)) -> Option<String>,
+) -> ToolOutput {
+    let statement_sha256 = sha256_hex(sql.as_bytes());
+    let presented = approvals::Presented {
+        tier: Some(tier.as_str().to_string()),
+        ruleset_version: c.ruleset_version.map(str::to_owned),
+        // The host cannot produce these yet (trust labels and parameter
+        // hashing are later phases); `None` says so, and the control plane
+        // then does not compare them rather than comparing them to nothing.
+        params_sha256: None,
+        trust_label_version: None,
+        taint_sources: None,
+        session_ref: None,
+    };
+    let answer = |outcome: Outcome, code: &'static str, message: String| {
+        let v = next_steps::execute_verdict(&outcome, c);
+        let event_id = emit(v.execution_status, &|ev| {
+            ev.rows_returned = Some(0);
+            ev.bytes_returned = Some(0);
+            ev.truncated = Some(false);
+        });
+        let a = if v.status == "PENDING_APPROVAL" {
+            base.clone().line(message.clone())
+        } else {
+            base.clone().error(code, &message, &[])
+        };
+        a.finish(&v, event_id)
+    };
+
+    let outcome = path
+        .client
+        .consume(&approvals::ConsumeRequest {
+            database_id: path.database_id.clone(),
+            identity: path.identity.clone(),
+            statement_sha256: statement_sha256.clone(),
+            presented: presented.clone(),
+            event_id: None,
+        })
+        .await;
+
+    match outcome {
+        approvals::Outcome::Consumed {
+            approved_rows,
+            approved_bound,
+            approval_id,
+            ..
+        } => {
+            // A grant without a row bound cannot be verified against anything,
+            // and §9.7 does not commit what it cannot verify.
+            let (Some(approved), Some(bound)) = (
+                approved_rows,
+                approved_bound.as_deref().and_then(Bound::parse),
+            ) else {
+                tracing::warn!(
+                    %approval_id,
+                    "An approval arrived without a row bound: nothing is committed on it"
+                );
+                return answer(
+                    Outcome::RolledBack {
+                        why: "unverifiable",
+                        approved: 0,
+                        actual: None,
+                        bound: "exact",
+                    },
+                    "IMPACT_MISMATCH",
+                    "Not run: the approval carries no row bound, so what it would change could not be checked against it.".to_string(),
+                );
+            };
+            let cap = u64::from(limits.max_rows);
+            let verified = run_approved(
+                rt,
+                caller,
+                sql,
+                &[],
+                limits.max_rows,
+                limits.statement_timeout_ms,
+                limits,
+                (approved, bound, cap),
+            )
+            .await;
+            verified_answer(path, &approval_id, verified, base, c, approved, bound, emit).await
+        }
+        approvals::Outcome::Pending {
+            approval_id,
+            expires_at,
+        } => {
+            let until = expires_at
+                .as_deref()
+                .map(|t| format!(" It expires at {t}."))
+                .unwrap_or_default();
+            answer(
+                Outcome::PendingApproval {
+                    approval_id: approval_id.clone(),
+                    command: cl.command.clone(),
+                    rows: None,
+                },
+                "PENDING_APPROVAL",
+                format!(
+                    "Waiting for a person to approve this statement (approval_id {approval_id}).{until}"
+                ),
+            )
+        }
+        approvals::Outcome::Denied {
+            approval_id,
+            reason,
+        } => answer(
+            Outcome::ApprovalDenied {
+                approval_id: approval_id.clone(),
+                reason: reason.clone(),
+            },
+            "APPROVAL_REJECTED",
+            format!(
+                "Not run: a person decided against this statement (approval_id {approval_id})."
+            ),
+        ),
+        approvals::Outcome::Expired { approval_id } => answer(
+            Outcome::ApprovalUnusable {
+                approval_id: approval_id.clone(),
+                why: "expired",
+                changed: Vec::new(),
+            },
+            "APPROVAL_EXPIRED",
+            "Not run: the approval for this statement ran out of time.".to_string(),
+        ),
+        approvals::Outcome::Spent { approval_id } => answer(
+            Outcome::ApprovalUnusable {
+                approval_id: Some(approval_id),
+                why: "spent",
+                changed: Vec::new(),
+            },
+            "APPROVAL_EXPIRED",
+            "Not run: the approval for this statement has already been used.".to_string(),
+        ),
+        approvals::Outcome::Stale {
+            approval_id,
+            changed,
+        } => answer(
+            Outcome::ApprovalUnusable {
+                approval_id: Some(approval_id),
+                why: "stale",
+                changed: changed.clone(),
+            },
+            "APPROVAL_STALE",
+            format!(
+                "Not run: the approval no longer covers this statement ({} changed).",
+                if changed.is_empty() {
+                    "something it was bound to".to_string()
+                } else {
+                    changed.join(", ")
+                }
+            ),
+        ),
+        // Nobody has been asked yet: measure the impact, then ask.
+        approvals::Outcome::None => {
+            open_request(rt, caller, path, base, c, tier, cl, sql, vd, limits, emit).await
+        }
+        // Fail closed. A control plane that cannot be reached, or whose answer
+        // this version cannot read, leaves the tier exactly where it was
+        // before an approval existed: refused.
+        approvals::Outcome::Unavailable { reason } => {
+            tracing::warn!(%reason, "The approval could not be checked: the statement is refused");
+            let enabled = if rt.read_tier().is_ok() {
+                vec!["read"]
+            } else {
+                Vec::new()
+            };
+            answer(
+                Outcome::TierNotEnabled {
+                    tier: tier.as_str(),
+                    command: cl.command.clone(),
+                    enabled_tiers: enabled,
+                    database: rt.database_name().to_string(),
+                    layer: Layer::Database,
+                },
+                "TIER_NOT_ENABLED",
+                format!(
+                    "The {} tier could not be checked for an approval right now.",
+                    tier.as_str()
+                ),
+            )
+        }
+    }
+}
+
+/// §9.7 step 1 and the request it opens. The preview runs the statement in a
+/// read-write transaction and rolls it back, so the approver is shown a
+/// measured count and not an estimate. A preview that cannot be measured still
+/// opens the request — without a count, so the control plane cannot bind one.
+#[allow(clippy::too_many_arguments)]
+async fn open_request(
+    rt: &Arc<Runtime>,
+    caller: &Caller,
+    path: &ApprovalPath,
+    base: Answer,
+    c: &ExecuteContext<'_>,
+    tier: Tier,
+    cl: &classify::Classified,
+    sql: &Arc<str>,
+    vd: &Verdict,
+    limits: &Limits,
+    emit: &impl Fn(&str, &dyn Fn(&mut TelemetryEvent)) -> Option<String>,
+) -> ToolOutput {
+    let rows = match run_preview(rt, caller, sql, &[], limits).await {
+        Ran::Done(o) if o.error.is_none() => {
+            o.command_tag.as_deref().and_then(impact::rows_from_tag)
+        }
+        // A preview that failed is not a reason to refuse: the approver is
+        // asked without a count, and a grant with no count commits nothing
+        // (§9.7 treats an unverifiable impact as a rollback).
+        Ran::Done(o) => {
+            tracing::warn!(error = ?o.error, "The approval preview did not measure the impact");
+            None
+        }
+        Ran::Unavailable { message, .. } => {
+            tracing::warn!(%message, "The approval preview could not run");
+            None
+        }
+        Ran::Killed(_) => None,
+    };
+    let outcome = path
+        .client
+        .open(&approvals::OpenRequest {
+            database_id: path.database_id.clone(),
+            identity: path.identity.clone(),
+            statement: sql.to_string(),
+            dialect: c.dialect.to_string(),
+            tier: tier.as_str().to_string(),
+            verdict: Some(vd.json.clone()),
+            presented: approvals::Presented {
+                tier: Some(tier.as_str().to_string()),
+                ruleset_version: c.ruleset_version.map(str::to_owned),
+                params_sha256: None,
+                trust_label_version: None,
+                taint_sources: None,
+                session_ref: None,
+            },
+            preview: rows.map(|rows| approvals::Preview {
+                rows,
+                // A rolled-back run counts exactly what it would have changed.
+                bound: "exact",
+                mode: "rollback_run",
+            }),
+        })
+        .await;
+    let finish = |outcome: Outcome, code: Option<&'static str>, message: String| {
+        let v = next_steps::execute_verdict(&outcome, c);
+        let event_id = emit(v.execution_status, &|ev| {
+            ev.rows_returned = Some(0);
+            ev.bytes_returned = Some(0);
+            ev.truncated = Some(false);
+        });
+        match code {
+            Some(code) => base.clone().error(code, &message, &[]).finish(&v, event_id),
+            None => base.clone().line(message).finish(&v, event_id),
+        }
+    };
+    match outcome {
+        approvals::Outcome::Pending { approval_id, .. } => {
+            let impact = match rows {
+                Some(n) => format!(" It would change {n} row(s)."),
+                None => String::new(),
+            };
+            finish(
+                Outcome::PendingApproval {
+                    approval_id: approval_id.clone(),
+                    command: cl.command.clone(),
+                    rows,
+                },
+                None,
+                format!(
+                    "Asked a person to approve this statement (approval_id {approval_id}).{impact}"
+                ),
+            )
+        }
+        // Anything else here means the request was not opened — including the
+        // pending ceiling, which arrives as Unavailable so an agent in a loop
+        // is told to stop rather than to retry.
+        other => {
+            tracing::warn!(?other, "The approval request was not opened");
+            let enabled = if rt.read_tier().is_ok() {
+                vec!["read"]
+            } else {
+                Vec::new()
+            };
+            finish(
+                Outcome::TierNotEnabled {
+                    tier: tier.as_str(),
+                    command: cl.command.clone(),
+                    enabled_tiers: enabled,
+                    database: rt.database_name().to_string(),
+                    layer: Layer::Database,
+                },
+                Some("TIER_NOT_ENABLED"),
+                format!(
+                    "The {} tier could not be opened for approval right now.",
+                    tier.as_str()
+                ),
+            )
+        }
+    }
+}
+
+/// What an approved execution answers (§9.7 step 2). Only [`Impact::Commit`]
+/// has kept anything; the rest ran and were undone.
+#[allow(clippy::too_many_arguments)]
+async fn verified_answer(
+    path: &ApprovalPath,
+    approval_id: &str,
+    verified: Verified,
+    base: Answer,
+    c: &ExecuteContext<'_>,
+    approved: u64,
+    bound: Bound,
+    emit: &impl Fn(&str, &dyn Fn(&mut TelemetryEvent)) -> Option<String>,
+) -> ToolOutput {
+    let Verified { ran, impact } = verified;
+    let rolled_back = |why: &'static str, actual: Option<u64>, message: String| {
+        let outcome = Outcome::RolledBack {
+            why,
+            approved,
+            actual,
+            bound: bound.as_str(),
+        };
+        let v = next_steps::execute_verdict(&outcome, c);
+        let event_id = emit(v.execution_status, &|ev| {
+            ev.rows_returned = Some(0);
+            ev.bytes_returned = Some(0);
+            ev.truncated = Some(false);
+        });
+        let code = if why == "cap_exceeded" {
+            "CAP_EXCEEDED"
+        } else {
+            "IMPACT_MISMATCH"
+        };
+        base.clone().error(code, &message, &[]).finish(&v, event_id)
+    };
+    match ran {
+        Ran::Killed(block) => {
+            // The kill switch cancelled it mid-statement; the transaction was
+            // rolled back before this point.
+            tracing::warn!(%approval_id, "An approved statement was cancelled by the kill switch");
+            rolled_back(
+                "unverifiable",
+                None,
+                format!(
+                    "Not kept: the statement was stopped while running ({}).",
+                    block.message
+                ),
+            )
+        }
+        Ran::Unavailable {
+            reason,
+            sqlstate,
+            message,
+        } => {
+            // §9.6: a failure that committed nothing gives the grant back, so
+            // the agent may retry the same bytes without asking again. The
+            // control plane decides which SQLSTATEs qualify; this only reports
+            // the one it saw.
+            if let Some(state) = sqlstate.as_deref() {
+                let returned = path.client.release(approval_id, state).await;
+                tracing::info!(%approval_id, %state, returned, "An approved statement failed before it committed");
+            }
+            let v = next_steps::execute_verdict(
+                &Outcome::Unavailable {
+                    reason,
+                    sqlstate: sqlstate.clone(),
+                    retry_after_s: 5,
+                },
+                c,
+            );
+            let event_id = emit(v.execution_status, &|_| {});
+            base.error(
+                "DATABASE_UNAVAILABLE",
+                &message,
+                &[("retry_after_s", json!(5))],
+            )
+            .finish(&v, event_id)
+        }
+        Ran::Done(outcome) => {
+            if let Some(e) = &outcome.error {
+                if let Some(state) = Some(e.sqlstate.as_str()) {
+                    let returned = path.client.release(approval_id, state).await;
+                    tracing::info!(%approval_id, %state, returned, "An approved statement was refused by the database");
+                }
+                let v = next_steps::execute_verdict(&Outcome::DatabaseError(e.sqlstate.clone()), c);
+                let event_id = emit(v.execution_status, &|_| {});
+                return base
+                    .error("DATABASE_ERROR", &e.message, &[])
+                    .finish(&v, event_id);
+            }
+            let actual = outcome
+                .command_tag
+                .as_deref()
+                .and_then(impact::rows_from_tag);
+            match impact {
+                Some(Impact::Commit) => {
+                    let v = next_steps::execute_verdict(
+                        &Outcome::Executed {
+                            verdict: VerdictFacts::default(),
+                            masked_columns: Vec::new(),
+                            limit_bound: false,
+                            truncation: None,
+                            row_count: outcome.rows.len(),
+                        },
+                        c,
+                    );
+                    let event_id = emit(v.execution_status, &|ev| {
+                        ev.rows_returned = actual;
+                        ev.truncated = Some(false);
+                    });
+                    let changed = actual.map_or_else(|| "rows".to_string(), |n| format!("{n} row(s)"));
+                    base.line(format!(
+                        "EXECUTED: changed {changed}, as approved (approval_id {approval_id})."
+                    ))
+                    .set("command_tag", json!(outcome.command_tag))
+                    .set("rows_affected", json!(actual))
+                    .set("duration_ms", json!(round1(outcome.db_time.as_secs_f64() * 1000.0)))
+                    .finish(&v, event_id)
+                }
+                Some(Impact::CapExceeded { cap, actual: n }) => rolled_back(
+                    "cap_exceeded",
+                    Some(n),
+                    format!("Not kept: it would have changed {n} row(s), past this tier's cap of {cap}."),
+                ),
+                Some(Impact::Mismatch {
+                    approved: a,
+                    actual: n,
+                    ..
+                }) => rolled_back(
+                    "impact_mismatch",
+                    Some(n),
+                    format!("Not kept: the approval was for {a} row(s) and it would have changed {n}."),
+                ),
+                Some(Impact::Unverifiable) | None => rolled_back(
+                    "unverifiable",
+                    None,
+                    "Not kept: the database did not report how many rows it changed, so it could not be checked against the approval.".to_string(),
+                ),
+            }
+        }
+    }
+}
+
 fn round1(ms: f64) -> f64 {
     (ms * 10.0).round() / 10.0
 }
@@ -1350,6 +1899,16 @@ pub async fn run_in_read_transaction(
                     .to_string(),
             };
         }
+        // `begin_read` never answers this — every dialect opens a read-only
+        // transaction; only the write transactions of §9.7 are PostgreSQL-only.
+        Err(BeginError::Unsupported) => {
+            rt.pool.put(checkout);
+            return Ran::Unavailable {
+                reason: Unavailable::Connect,
+                sqlstate: None,
+                message: "This database does not open a read-only transaction.".to_string(),
+            };
+        }
         Err(BeginError::Db(e)) => {
             rt.pool.put(checkout);
             tracing::warn!(sqlstate = %e.sqlstate, "The read-only transaction could not be opened");
@@ -1449,6 +2008,279 @@ pub async fn run_in_read_transaction(
                 None => Ran::Done(Box::new(outcome)),
             }
         }
+    }
+}
+
+/// How an approved execution went (§9.7 step 2). `impact` is absent when the
+/// statement never ran: there is nothing to compare, and nothing was kept.
+pub struct Verified {
+    pub ran: Ran,
+    pub impact: Option<Impact>,
+}
+
+/// §9.7 step 1. Runs `bytes` in a read-write transaction that always ends in
+/// ROLLBACK, and answers with the command tag: how many rows it *would*
+/// change. Nothing is kept, and no row is read back — a preview measures the
+/// impact, it does not show the data.
+pub async fn run_preview(
+    rt: &Arc<Runtime>,
+    caller: &Caller,
+    bytes: &str,
+    params: &[Option<String>],
+    limits: &Limits,
+) -> Ran {
+    run_write_transaction(
+        rt,
+        caller,
+        None,
+        bytes,
+        params,
+        0,
+        PREVIEW_TIMEOUT_MS,
+        limits,
+    )
+    .await
+    .ran
+}
+
+/// §9.7 step 2. Runs an approved statement in a read-write transaction and
+/// commits it only when its row count matched what the approver bound it to.
+/// Every other outcome — a mismatch, a count the database did not report, a
+/// cap exceeded — ends in ROLLBACK, so nothing is kept that nobody approved.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_approved(
+    rt: &Arc<Runtime>,
+    caller: &Caller,
+    bytes: &str,
+    params: &[Option<String>],
+    max_rows: u32,
+    timeout_ms: u32,
+    limits: &Limits,
+    approval: (u64, Bound, u64),
+) -> Verified {
+    run_write_transaction(
+        rt,
+        caller,
+        Some(approval),
+        bytes,
+        params,
+        max_rows,
+        timeout_ms,
+        limits,
+    )
+    .await
+}
+
+/// The preview's own statement timeout (§9.7 step 1): it holds write locks
+/// while it measures, so it is cut short well before a tier's own timeout.
+const PREVIEW_TIMEOUT_MS: u32 = 5_000;
+
+/// The shared body of both §9.7 steps. They differ in the BEGIN (through
+/// `approval`, which also carries what the commit is decided from), the
+/// timeout and whether rows are read back — never in how the transaction is
+/// watched, ended or returned to the pool.
+#[allow(clippy::too_many_arguments)]
+async fn run_write_transaction(
+    rt: &Arc<Runtime>,
+    caller: &Caller,
+    approval: Option<(u64, Bound, u64)>,
+    bytes: &str,
+    params: &[Option<String>],
+    max_rows: u32,
+    timeout_ms: u32,
+    limits: &Limits,
+) -> Verified {
+    let unavailable = |reason, message: &str| Verified {
+        ran: Ran::Unavailable {
+            reason,
+            sqlstate: None,
+            message: message.to_string(),
+        },
+        impact: None,
+    };
+    let mut checkout = match rt.pool.get().await {
+        Ok(c) => c,
+        Err(CheckoutError::Busy) => {
+            return unavailable(Unavailable::PoolBusy, "Every database connection is busy.");
+        }
+        Err(CheckoutError::Connect(e)) => {
+            tracing::warn!(step = e.step, sqlstate = ?e.sqlstate, error = %e.message, "Could not connect to the database");
+            let reason = match e.step {
+                "auth" => Unavailable::Auth,
+                "tls" => Unavailable::Tls,
+                _ => Unavailable::Connect,
+            };
+            return Verified {
+                ran: Ran::Unavailable {
+                    reason,
+                    sqlstate: e.sqlstate.clone(),
+                    message: capitalize(&format!("{}: {}", e.step, e.message)),
+                },
+                impact: None,
+            };
+        }
+    };
+    let search_path = rt.search_path(&rt.policy_for_db_user());
+    let begun = if approval.is_some() {
+        checkout
+            .conn
+            .begin_approved(timeout_ms, limits.lock_timeout_ms, search_path.as_deref())
+            .await
+    } else {
+        checkout
+            .conn
+            .begin_preview(timeout_ms, limits.lock_timeout_ms, search_path.as_deref())
+            .await
+    };
+    match begun {
+        Ok(()) => {}
+        Err(BeginError::Broken) => {
+            checkout.conn.mark_broken();
+            rt.pool.put(checkout);
+            return unavailable(
+                Unavailable::Connect,
+                "The database connection failed while opening the transaction.",
+            );
+        }
+        Err(BeginError::Unsupported) => {
+            rt.pool.put(checkout);
+            return unavailable(
+                Unavailable::Connect,
+                "This database does not run statements above the read tier.",
+            );
+        }
+        Err(BeginError::Db(e)) => {
+            rt.pool.put(checkout);
+            tracing::warn!(sqlstate = %e.sqlstate, "The read-write transaction could not be opened");
+            return Verified {
+                ran: Ran::Done(Box::new(RunOutcome {
+                    error: Some(DbError {
+                        message: format!("the transaction could not be opened: {}", e.message),
+                        ..e
+                    }),
+                    ..Default::default()
+                })),
+                impact: None,
+            };
+        }
+    }
+
+    // The same watcher as a read's: the client-side deadline and the kill
+    // switch. A statement cancelled here has changed nothing — the transaction
+    // is still open and is rolled back below.
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let watcher = checkout.conn.cancel_handle().map(|handle| {
+        let rt = Arc::clone(rt);
+        let caller = caller.clone();
+        tokio::spawn(async move {
+            let deadline =
+                tokio::time::Instant::now() + Duration::from_millis(u64::from(timeout_ms) + 1_500);
+            let mut tick = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut stopped => return Watch::Quiet,
+                    _ = tick.tick() => {}
+                }
+                if let Some(b) = rt.kill_switch_block(&caller) {
+                    handle.cancel().await;
+                    return Watch::Killed(b);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    handle.cancel().await;
+                    return Watch::Cancelled;
+                }
+            }
+        })
+    });
+    let read_limits = ReadLimits {
+        max_rows,
+        max_cell_bytes: limits.max_cell_bytes,
+        max_result_bytes: limits.max_result_bytes,
+    };
+    let hard = Duration::from_millis(u64::from(timeout_ms) + 10_000);
+    let result =
+        tokio::time::timeout(hard, checkout.conn.run_open(bytes, params, read_limits)).await;
+    let _ = stop.send(());
+    let watch = match watcher {
+        Some(w) => w.await.unwrap_or(Watch::Quiet),
+        None => Watch::Quiet,
+    };
+    let killed = match &watch {
+        Watch::Killed(b) => Some(Arc::clone(b)),
+        Watch::Quiet | Watch::Cancelled => None,
+    };
+
+    let outcome = match result {
+        Err(_) => {
+            checkout.conn.mark_broken();
+            rt.pool.put(checkout);
+            return unavailable(Unavailable::Connect, "The database did not answer in time.");
+        }
+        Ok(Err(e)) => {
+            if let RunError::Io(e) = &e {
+                tracing::warn!(error_kind = ?e.kind(), error = %e, "The database connection broke during a statement");
+            }
+            checkout.conn.mark_broken();
+            rt.pool.put(checkout);
+            return unavailable(
+                Unavailable::Connect,
+                "The database connection broke during the statement.",
+            );
+        }
+        Ok(Ok(o)) => o,
+    };
+
+    // The verdict, then the end of the transaction. A cancelled or killed
+    // statement, or one the database refused, is never committed whatever the
+    // approval said.
+    let impact = match &approval {
+        None => None,
+        Some((approved, bound, cap)) => {
+            let actual = if outcome.error.is_some() || killed.is_some() {
+                None
+            } else {
+                outcome
+                    .command_tag
+                    .as_deref()
+                    .and_then(impact::rows_from_tag)
+            };
+            Some(impact::impact_verdict(*approved, *bound, actual, *cap))
+        }
+    };
+    let commit = matches!(impact, Some(Impact::Commit)) && matches!(watch, Watch::Quiet);
+    if let Err(e) = checkout.conn.finish(commit).await {
+        tracing::warn!(?e, commit, "The transaction could not be ended cleanly");
+        checkout.conn.mark_broken();
+        rt.pool.put(checkout);
+        // A COMMIT that did not report success may or may not have been
+        // applied: the agent is told the statement did not complete, and the
+        // grant is not released (the attempt was spent).
+        return Verified {
+            ran: Ran::Unavailable {
+                reason: Unavailable::Connect,
+                sqlstate: None,
+                message: if commit {
+                    "The database did not confirm the commit.".to_string()
+                } else {
+                    "The database connection failed while undoing the statement.".to_string()
+                },
+            },
+            impact,
+        };
+    }
+    if !matches!(watch, Watch::Quiet) {
+        // A CancelRequest was sent: the server may still act on it after the
+        // statement ended, so this connection is not reused.
+        checkout.conn.mark_broken();
+    }
+    rt.pool.put(checkout);
+    Verified {
+        ran: match killed {
+            Some(b) => Ran::Killed(b),
+            None => Ran::Done(Box::new(outcome)),
+        },
+        impact,
     }
 }
 

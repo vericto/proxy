@@ -91,6 +91,10 @@ pub struct Runtime {
     pub session_id: String,
     /// The read-only check of the database role (startup), once it ran.
     pub role_check: arc_swap::ArcSwapOption<crate::mcp::readonly::RoleCheck>,
+    /// The statement-approval client (§9.6). Absent in local mode: with no
+    /// control plane there is nobody to ask, which is one more reason the
+    /// tiers above `read` are refused there.
+    pub approvals: Option<crate::mcp::approvals::Client>,
 }
 
 /// The MCP client's declared `clientInfo`.
@@ -156,6 +160,24 @@ impl Runtime {
         let mut ids = identity::from_bundle(self.shared.watch.mcp().as_deref());
         ids.extend(self.local_tokens.iter().cloned());
         ids
+    }
+
+    /// Whether a tier above `read` can run at all in this process.
+    ///
+    /// Both halves have to agree, and they are not interchangeable:
+    ///
+    ///   - the operator asked for one (`VERICTO_MCP_TIERS`), and
+    ///   - the control plane allows it — `mcp_write_tiers_allowed` in the signed
+    ///     bundle, which is the write gate of design §9.11 and is false until
+    ///     the engine's open parser bypasses are closed.
+    ///
+    /// The bundle half is the one that matters: a self-hosted proxy whose
+    /// operator sets `VERICTO_MCP_TIERS=read,write` still runs reads only, which
+    /// is exactly what the gate is for. A bundle that cannot be read (no control
+    /// plane, a sync that has not landed) reports false, so the gate is shut by
+    /// absence as well as by value.
+    pub fn tiers_above_read(&self) -> bool {
+        !self.cfg.requested_tiers_above_read.is_empty() && self.shared.watch.write_tiers_allowed()
     }
 
     /// The per-call limits in force: this process's, lowered to the control

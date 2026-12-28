@@ -581,6 +581,30 @@ impl PgConn {
         limits: ReadLimits,
         then: &str,
     ) -> Result<RunOutcome, RunError> {
+        self.run_inner(sql, params, limits, Some(then)).await
+    }
+
+    /// Runs `sql` the same way but pipelines nothing after the `Sync`, so the
+    /// transaction is still open when this returns: the caller decides `COMMIT`
+    /// or `ROLLBACK` from the command tag it just read (design §9.7 step 2).
+    /// One more round trip than [`Self::run`], which is the point — the
+    /// decision cannot be made before the row count is known.
+    pub async fn run_open(
+        &mut self,
+        sql: &str,
+        params: &[Option<String>],
+        limits: ReadLimits,
+    ) -> Result<RunOutcome, RunError> {
+        self.run_inner(sql, params, limits, None).await
+    }
+
+    async fn run_inner(
+        &mut self,
+        sql: &str,
+        params: &[Option<String>],
+        limits: ReadLimits,
+        then: Option<&str>,
+    ) -> Result<RunOutcome, RunError> {
         let mut buf = BytesMut::new();
         // Parameter types are left to the server (0 = unspecified), as a
         // driver that sends text values does.
@@ -608,7 +632,9 @@ impl PgConn {
         let execute_rows = limits.max_rows.saturating_add(1).min(i32::MAX as u32) as i32;
         frontend::execute("", execute_rows, &mut buf)?;
         frontend::sync(&mut buf);
-        frontend::query(then, &mut buf)?;
+        if let Some(then) = then {
+            frontend::query(then, &mut buf)?;
+        }
 
         let started = Instant::now();
         self.write(&buf).await?;
@@ -669,6 +695,10 @@ impl PgConn {
                     if first_z {
                         out.db_time = started.elapsed();
                         first_z = false;
+                        // Nothing was pipelined: the transaction stays open.
+                        if then.is_none() {
+                            return Ok(out);
+                        }
                     } else {
                         return Ok(out);
                     }

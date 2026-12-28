@@ -21,6 +21,7 @@
 //!   is never replaced by the built-in rules ([`control_plane_intent`]).
 //! * The TCP listener is off in this mode.
 
+pub mod approvals;
 pub mod check;
 pub mod classify;
 pub mod config;
@@ -32,6 +33,7 @@ pub mod errors;
 pub mod execute;
 pub mod http;
 pub mod identity;
+pub mod impact;
 pub mod mysql;
 pub mod next_steps;
 pub mod pg;
@@ -288,13 +290,13 @@ pub async fn run(args: Vec<String>) {
 
     let mut trusted_keys = false;
     let mut shutdown_flush = None;
-    let (telemetry, linked, database_id, process_key) = match control_plane {
+    let (telemetry, linked, database_id, process_key, approvals) = match control_plane {
         None => {
             warnings.push(json!({
                 "code": "no_control_plane",
                 "message": "no control plane (local mode): the built-in ruleset only, without the workspace's rules, masks, allowlists, kill switch or reporting",
             }));
-            (None, false, None, None)
+            (None, false, None, None, None)
         }
         Some(cp) => {
             if cp.database_id.is_none() {
@@ -384,7 +386,17 @@ pub async fn run(args: Vec<String>) {
                 identity::sha256_hex(cp.api_key.as_bytes()),
                 identity::fingerprint(&cp.api_key),
             );
-            (sink, true, cp.database_id.clone(), Some(key))
+            let approvals = approvals::Client::new(approvals::Endpoint {
+                api_url: cp.api_url.trim_end_matches('/').to_string(),
+                api_key: cp.api_key.clone(),
+            });
+            (
+                sink,
+                true,
+                cp.database_id.clone(),
+                Some(key),
+                Some(approvals),
+            )
         }
     };
     let require_control_plane = cfg.require_control_plane.unwrap_or(linked) && linked;
@@ -430,6 +442,7 @@ pub async fn run(args: Vec<String>) {
         local_tokens,
         session_id: uuid::Uuid::new_v4().to_string(),
         role_check: Default::default(),
+        approvals,
     });
     // The read-only check of the database role (hard mode, 5.2.0): before
     // serving with --require-read-only, else in the background.

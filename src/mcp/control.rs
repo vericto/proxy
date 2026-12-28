@@ -18,6 +18,15 @@ pub const BEGIN_READ_ONLY: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE 
 /// How every call ends.
 pub const ROLLBACK: &str = "ROLLBACK";
 
+/// A statement above `read` runs in a read-write transaction — the preview and
+/// the approved execution both (design §9.7). It is still one statement per
+/// transaction, so [`ROLLBACK`] undoes all of it and no `SAVEPOINT` is needed.
+pub const BEGIN_READ_WRITE: &str = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ WRITE";
+
+/// How an approved execution ends when its row count matched what the approver
+/// bound it to. Every other outcome ends in [`ROLLBACK`].
+pub const COMMIT: &str = "COMMIT";
+
 /// The session settings every call pins inside its transaction (`SET LOCAL`,
 /// so a pooler in transaction mode cannot hand the next call a session with
 /// other settings). The values are fixed: results in UTC and ISO 8601, exact
@@ -36,10 +45,81 @@ pub fn read_transaction(
     lock_timeout_ms: u32,
     search_path: Option<&[String]>,
 ) -> String {
-    // The transaction may stay open only a little longer than the statement.
+    // The body is shared with the write transactions of §9.7: the tiers differ
+    // in their BEGIN and their timeouts, never in the settings they pin, and a
+    // read whose pinned settings drifted from a write's would make the two
+    // return differently formatted values for the same data.
+    transaction(
+        BEGIN_READ_ONLY,
+        statement_timeout_ms,
+        lock_timeout_ms,
+        search_path,
+    )
+}
+
+/// The control batch for a **preview** (design §9.7 step 1): the same
+/// read-write transaction the real execution will use, with its own short
+/// timeouts, so the approver is shown the statement's effect before deciding.
+///
+/// The caller runs the agent's statement after this, reads the row count from
+/// `CommandComplete`, discards any `RETURNING` rows and sends [`ROLLBACK`].
+/// Nothing is committed, so the only traces a preview can leave are the ones
+/// `ROLLBACK` does not undo — sequence increments and whatever a trigger does
+/// outside the database — which is why a database whose triggers have external
+/// effects is set to `explain_only` instead (§9.7, `preview_mode`).
+///
+/// Two timeouts and why they are lower than the tier's: a preview takes the
+/// same row locks as the real statement, and it is taken while **nobody is
+/// waiting on an approval yet**. A preview that cannot get its locks in a
+/// second is not an approval ("could not estimate: the rows are busy") — it
+/// must never sit in the lock queue in front of application traffic.
+pub fn preview_transaction(
+    preview_timeout_ms: u32,
+    lock_timeout_ms: u32,
+    search_path: Option<&[String]>,
+) -> String {
+    transaction(
+        BEGIN_READ_WRITE,
+        preview_timeout_ms,
+        lock_timeout_ms,
+        search_path,
+    )
+}
+
+/// The control batch for an **approved execution** (design §9.7 step 2): the
+/// tier's own timeouts, and otherwise identical to the preview, because the
+/// approval is bound to the statement running under the same settings it was
+/// previewed under.
+///
+/// The impact check happens after the statement and **inside** this
+/// transaction, with its row locks still held, so nothing can change between
+/// the check and the `COMMIT`. The caller sends [`COMMIT`] only when the count
+/// matched the approved bound, and [`ROLLBACK`] on anything else.
+pub fn approved_write_transaction(
+    statement_timeout_ms: u32,
+    lock_timeout_ms: u32,
+    search_path: Option<&[String]>,
+) -> String {
+    transaction(
+        BEGIN_READ_WRITE,
+        statement_timeout_ms,
+        lock_timeout_ms,
+        search_path,
+    )
+}
+
+/// The shared body of all three: the BEGIN, the three timeouts and the pinned
+/// settings, with the validated search path last. The transaction may stay open
+/// only a little longer than the statement it holds.
+fn transaction(
+    begin: &str,
+    statement_timeout_ms: u32,
+    lock_timeout_ms: u32,
+    search_path: Option<&[String]>,
+) -> String {
     let idle_ms = statement_timeout_ms.saturating_add(5_000);
     let mut s = format!(
-        "{BEGIN_READ_ONLY}; SET LOCAL statement_timeout = {statement_timeout_ms}; \
+        "{begin}; SET LOCAL statement_timeout = {statement_timeout_ms}; \
          SET LOCAL lock_timeout = {lock_timeout_ms}; \
          SET LOCAL idle_in_transaction_session_timeout = {idle_ms}; {PINNED}"
     );
@@ -230,10 +310,12 @@ pub fn access_probe(mysql: bool, schema: &str, table: &str, columns: &[&str]) ->
 #[cfg(test)]
 pub fn is_control(text: &str) -> bool {
     text == ROLLBACK
+        || text == COMMIT
         || text == CATALOG_COLUMNS
         || text == CATALOG_KEYS
         || text == ROLE_CHECK
         || (text.starts_with(BEGIN_READ_ONLY) && text.contains(PINNED))
+        || (text.starts_with(BEGIN_READ_WRITE) && text.contains(PINNED))
 }
 
 #[cfg(test)]
@@ -261,6 +343,62 @@ mod tests {
         assert!(pg_query::parse(CATALOG_COLUMNS).is_ok());
         assert!(pg_query::parse(CATALOG_KEYS).is_ok());
         assert!(pg_query::parse(ROLE_CHECK).is_ok());
+    }
+
+    #[test]
+    fn the_write_batches_parse_and_are_read_write() {
+        // §9.7: the preview and the approved execution run under the SAME
+        // settings, because the approval is bound to what the preview showed.
+        // Only the BEGIN and the timeouts may differ from a read.
+        let preview = preview_transaction(5_000, 1_000, Some(&["app".into()]));
+        let exec = approved_write_transaction(15_000, 1_000, Some(&["app".into()]));
+
+        for s in [&preview, &exec] {
+            let parts = pg_query::split_with_parser(s).unwrap();
+            assert_eq!(parts.len(), 11, "{s}");
+            assert!(s.starts_with(BEGIN_READ_WRITE), "{s}");
+            assert!(s.contains(PINNED), "{s}");
+            assert!(s.contains("lock_timeout = 1000"), "{s}");
+            assert!(s.ends_with("search_path = \"app\""), "{s}");
+            assert!(is_control(s), "{s}");
+            // READ ONLY would make every write fail with 25006 instead of
+            // running, which is the one difference that must be present.
+            assert!(!s.contains("READ ONLY"), "{s}");
+        }
+
+        // The preview's own timeouts: short on purpose. A preview waits for the
+        // same row locks as the real statement, with nobody yet waiting on an
+        // approval, so it must never queue in front of application traffic.
+        assert!(preview.contains("statement_timeout = 5000"), "{preview}");
+        assert!(
+            preview.contains("idle_in_transaction_session_timeout = 10000"),
+            "{preview}"
+        );
+        assert!(exec.contains("statement_timeout = 15000"), "{exec}");
+        assert!(
+            exec.contains("idle_in_transaction_session_timeout = 20000"),
+            "{exec}"
+        );
+
+        // A read and a write pin identical settings, so the same data comes
+        // back formatted the same way through either path.
+        let read = read_transaction(5_000, 1_000, Some(&["app".into()]));
+        assert_eq!(
+            read.replace(BEGIN_READ_ONLY, ""),
+            preview.replace(BEGIN_READ_WRITE, ""),
+            "a read and a preview differ in more than their BEGIN"
+        );
+
+        // A schema name from the bundle is an identifier here too.
+        let s = preview_transaction(5_000, 1_000, Some(&["x\"; DROP TABLE t; --".into()]));
+        assert!(
+            s.ends_with("search_path = \"x\"\"; DROP TABLE t; --\""),
+            "{s}"
+        );
+        assert_eq!(pg_query::split_with_parser(&s).unwrap().len(), 11);
+
+        assert!(pg_query::parse(COMMIT).is_ok());
+        assert!(is_control(COMMIT));
     }
 
     #[test]

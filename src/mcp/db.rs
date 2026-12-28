@@ -36,13 +36,33 @@ impl CancelHandle {
     }
 }
 
-/// Why the read-only transaction is not open.
+/// Why the transaction is not open.
 #[derive(Debug)]
 pub enum BeginError {
     /// The connection failed (never reused).
     Broken,
     /// The database refused a control statement (the connection is fine).
     Db(DbError),
+    /// This dialect does not run this kind of transaction (MySQL and MariaDB:
+    /// the write tiers of §9.7).
+    Unsupported,
+}
+
+/// Opens a transaction on PostgreSQL with `batch`, the control statements of
+/// one call. Shared by the read, preview and approved transactions: they
+/// differ in the batch, never in how a failure is handled.
+async fn begin_pg(c: &mut PgConn, batch: &str) -> Result<(), BeginError> {
+    match c.control(batch).await {
+        Ok(b'T') => Ok(()),
+        Ok(_) | Err(RunError::Io(_)) => {
+            c.broken = true;
+            Err(BeginError::Broken)
+        }
+        Err(RunError::Control(e)) => {
+            let _ = c.control(control::ROLLBACK).await;
+            Err(BeginError::Db(e))
+        }
+    }
 }
 
 impl Conn {
@@ -115,23 +135,98 @@ impl Conn {
             Conn::Pg(c) => {
                 let batch =
                     control::read_transaction(statement_timeout_ms, lock_timeout_ms, search_path);
-                match c.control(&batch).await {
-                    Ok(b'T') => Ok(()),
-                    Ok(_) | Err(RunError::Io(_)) => {
-                        c.broken = true;
-                        Err(BeginError::Broken)
-                    }
-                    Err(RunError::Control(e)) => {
-                        let _ = c.control(control::ROLLBACK).await;
-                        Err(BeginError::Db(e))
-                    }
-                }
+                begin_pg(c, &batch).await
             }
             Conn::My(c) => match c.begin(statement_timeout_ms, lock_timeout_ms).await {
                 Ok(()) => Ok(()),
                 Err(mysql::BeginError::Broken) => Err(BeginError::Broken),
                 Err(mysql::BeginError::Db(e)) => Err(BeginError::Db(e)),
             },
+        }
+    }
+
+    /// Opens the read-write transaction a preview runs in (§9.7 step 1). What
+    /// the statement would change is measured and then rolled back, so the
+    /// preview's own timeouts are short: it holds write locks while it runs.
+    pub async fn begin_preview(
+        &mut self,
+        preview_timeout_ms: u32,
+        lock_timeout_ms: u32,
+        search_path: Option<&[String]>,
+    ) -> Result<(), BeginError> {
+        let batch = control::preview_transaction(preview_timeout_ms, lock_timeout_ms, search_path);
+        self.begin_write_tx(&batch).await
+    }
+
+    /// Opens the read-write transaction an approved statement runs in (§9.7
+    /// step 2), with the tier's own timeouts.
+    pub async fn begin_approved(
+        &mut self,
+        statement_timeout_ms: u32,
+        lock_timeout_ms: u32,
+        search_path: Option<&[String]>,
+    ) -> Result<(), BeginError> {
+        let batch =
+            control::approved_write_transaction(statement_timeout_ms, lock_timeout_ms, search_path);
+        self.begin_write_tx(&batch).await
+    }
+
+    /// PostgreSQL only. The write tiers are not wired for MySQL and MariaDB
+    /// yet, and a `BEGIN` that silently ran read-write there would be worse
+    /// than a refusal: the caller would believe the statement was previewed.
+    async fn begin_write_tx(&mut self, batch: &str) -> Result<(), BeginError> {
+        match self {
+            Conn::Pg(c) => begin_pg(c, batch).await,
+            Conn::My(_) => Err(BeginError::Unsupported),
+        }
+    }
+
+    /// Runs `sql` and leaves the transaction open, for the caller to end with
+    /// [`Self::finish`] once it has compared the row count with what the
+    /// approver bound it to (§9.7). PostgreSQL only, as [`Self::begin_preview`].
+    pub async fn run_open(
+        &mut self,
+        sql: &str,
+        params: &[Option<String>],
+        limits: ReadLimits,
+    ) -> Result<RunOutcome, RunError> {
+        match self {
+            Conn::Pg(c) => c.run_open(sql, params, limits).await,
+            // Unreachable through begin_write_tx, which refuses MySQL first.
+            Conn::My(c) => {
+                c.broken = true;
+                Err(RunError::Io(std::io::Error::other(
+                    "the write tiers are not wired for MySQL",
+                )))
+            }
+        }
+    }
+
+    /// Ends an open transaction: `COMMIT` when the impact matched the
+    /// approval, `ROLLBACK` in every other case (§9.7). A `COMMIT` that does
+    /// not leave the connection idle is treated as broken rather than reused.
+    pub async fn finish(&mut self, commit: bool) -> Result<(), BeginError> {
+        let stmt = if commit {
+            control::COMMIT
+        } else {
+            control::ROLLBACK
+        };
+        match self {
+            Conn::Pg(c) => match c.control(stmt).await {
+                Ok(b'I') => Ok(()),
+                Ok(_) | Err(RunError::Io(_)) => {
+                    c.broken = true;
+                    Err(BeginError::Broken)
+                }
+                Err(RunError::Control(e)) => {
+                    // A failed COMMIT leaves the transaction to be undone.
+                    if commit {
+                        let _ = c.control(control::ROLLBACK).await;
+                    }
+                    Err(BeginError::Db(e))
+                }
+            },
+            Conn::My(_) => Err(BeginError::Unsupported),
         }
     }
 

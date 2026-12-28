@@ -490,6 +490,40 @@ pub enum Outcome {
         tier: &'static str,
         command: String,
     },
+    /// A person has been asked and has not decided yet (§9.6). The statement
+    /// did not run; nothing about it may be rephrased and retried.
+    PendingApproval {
+        approval_id: String,
+        command: String,
+        /// What the preview measured it would change, when there was one.
+        rows: Option<u64>,
+    },
+    /// A person decided against it.
+    ApprovalDenied {
+        approval_id: String,
+        reason: Option<String>,
+    },
+    /// The approval no longer covers what was presented: it expired, it was
+    /// already spent, or a bound field changed since the approver saw it.
+    ApprovalUnusable {
+        approval_id: Option<String>,
+        /// `expired` | `spent` | `stale`.
+        why: &'static str,
+        /// The §9.6 fields that changed, for `stale`.
+        changed: Vec<String>,
+    },
+    /// The statement ran and was undone (§9.7 step 2): its row count was not
+    /// the one that was approved, it passed the tier's cap, or the database
+    /// did not report a count at all. Nothing was kept in any of the three.
+    RolledBack {
+        /// `impact_mismatch` | `cap_exceeded` | `unverifiable`.
+        why: &'static str,
+        approved: u64,
+        /// Absent when the database reported no count.
+        actual: Option<u64>,
+        /// `exact` | `at_most`.
+        bound: &'static str,
+    },
     InvalidInput(InvalidReason),
     DatabaseError(String),
     Timeout(u32),
@@ -926,6 +960,138 @@ pub fn execute_verdict(o: &Outcome, ctx: &ExecuteContext<'_>) -> ExecuteVerdict 
                 vec![one("request_write_access", message, None, None)],
             )
         }
+        // The approval path (§9.6). None of these four is a reason to rewrite
+        // the statement: a rephrased statement is a different statement, which
+        // nobody has approved, so every message says to wait or to ask a
+        // person rather than to try again.
+        Outcome::PendingApproval {
+            approval_id,
+            command,
+            rows,
+        } => {
+            let impact = match rows {
+                Some(n) => format!(" It would change {}.", plural(*n as usize, "row", "rows")),
+                None => String::new(),
+            };
+            // The tool that answers "has anyone decided yet" is registered
+            // with the rest of phase 1; until it is, `has` is false and the
+            // hint is simply absent.
+            let watch = call_hint(ctx.access, "sql_approval_status", None)
+                .map(|h| format!(" You can {h} with approval_id {approval_id}."))
+                .unwrap_or_default();
+            out(
+                // Waiting is not an error: the statement is still live, and
+                // `status` is what tells the agent so (§14.1).
+                "PENDING_APPROVAL",
+                None,
+                "pending_approval",
+                vec![one(
+                    "await_approval",
+                    format!(
+                        "not run: {} is waiting for a person to approve it (approval_id {approval_id}).{impact} Tell the user it is waiting and stop; do not rewrite it, a different statement needs its own approval.{watch}",
+                        article(command)
+                    ),
+                    None,
+                    None,
+                )],
+            )
+        }
+        Outcome::ApprovalDenied {
+            approval_id,
+            reason,
+        } => {
+            let because = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                Some(r) => format!(" They said: {r}"),
+                None => String::new(),
+            };
+            out(
+                "BLOCKED",
+                Some("APPROVAL_REJECTED"),
+                "blocked",
+                vec![one(
+                    "stop",
+                    format!(
+                        "not run: a person decided against this statement (approval_id {approval_id}).{because} Tell the user and stop. Rephrasing will not help."
+                    ),
+                    None,
+                    None,
+                )],
+            )
+        }
+        Outcome::ApprovalUnusable {
+            approval_id,
+            why,
+            changed,
+        } => {
+            let which = approval_id
+                .as_deref()
+                .map(|id| format!(" (approval_id {id})"))
+                .unwrap_or_default();
+            let what = match *why {
+                "spent" => "has already been used".to_string(),
+                "stale" if !changed.is_empty() => format!(
+                    "no longer covers this statement: {} changed since it was approved",
+                    changed.join(", ")
+                ),
+                "stale" => {
+                    "no longer covers this statement: something it was bound to changed".to_string()
+                }
+                _ => "ran out of time".to_string(),
+            };
+            out(
+                "BLOCKED",
+                // A grant already spent is an expired grant as far as the
+                // agent is concerned: it is gone and will not come back.
+                Some(if *why == "stale" {
+                    "APPROVAL_STALE"
+                } else {
+                    "APPROVAL_EXPIRED"
+                }),
+                "expired",
+                vec![one(
+                    "request_new_approval",
+                    format!(
+                        "not run: the approval{which} {what}. Ask the user whether to request it again; do not change the statement to get around it."
+                    ),
+                    None,
+                    None,
+                )],
+            )
+        }
+        Outcome::RolledBack {
+            why,
+            approved,
+            actual,
+            bound,
+        } => {
+            let seen = match actual {
+                Some(n) => format!("{n}"),
+                None => "an unreported number of".to_string(),
+            };
+            let message = match *why {
+                "cap_exceeded" => format!(
+                    "undone: it would have changed {seen} rows, past this tier's cap. Nothing was kept. Tell the user; a bigger change needs a person to raise the cap."
+                ),
+                "unverifiable" => "undone: the database did not report how many rows it changed, so it could not be checked against the approval. Nothing was kept. Tell the user.".to_string(),
+                _ => format!(
+                    "undone: the approval was for {approved} rows ({bound}) and it would have changed {seen}. Nothing was kept. Tell the user the data changed since they approved it; a new approval is needed."
+                ),
+            };
+            out(
+                "BLOCKED",
+                Some(if *why == "cap_exceeded" {
+                    "CAP_EXCEEDED"
+                } else {
+                    "IMPACT_MISMATCH"
+                }),
+                match *why {
+                    "cap_exceeded" => "cap_exceeded",
+                    "unverifiable" => "rolled_back",
+                    _ => "impact_mismatch",
+                },
+                vec![one("request_new_approval", message, None, None)],
+            )
+        }
         Outcome::TierMismatch { tier, command } => out(
             "ERROR",
             Some("INVALID_INPUT"),
@@ -1058,6 +1224,213 @@ mod tests {
 
     fn s(v: &Value, k: &str) -> Option<String> {
         v.get(k).and_then(Value::as_str).map(str::to_string)
+    }
+
+    /// The approval outcomes of §9.6 and §9.7. They are not in the shared
+    /// fixture yet (listing them there is a change to the contract both
+    /// repositories read); these pin the vocabulary the design fixes, which is
+    /// what the control plane validates an event against.
+    mod approvals {
+        use super::*;
+
+        fn verdict(o: &Outcome) -> ExecuteVerdict {
+            let access = Access(Vec::new());
+            let ctx = ExecuteContext {
+                access: &access,
+                dialect: "postgres",
+                ruleset_version: Some("v1"),
+            };
+            execute_verdict(o, &ctx)
+        }
+
+        #[test]
+        fn waiting_for_a_person_is_not_an_error_and_never_says_retry() {
+            let v = verdict(&Outcome::PendingApproval {
+                approval_id: "a-1".into(),
+                command: "DELETE".into(),
+                rows: Some(3),
+            });
+            assert_eq!(v.status, "PENDING_APPROVAL");
+            assert_eq!(v.error_code, None, "waiting is not an error");
+            assert_eq!(v.execution_status, "pending_approval");
+            assert_eq!(v.next_action(), "await_approval");
+            let m = &v.next_steps[0].message;
+            assert!(m.contains("a-1"), "{m}");
+            assert!(m.contains("3 rows"), "the impact is in the message: {m}");
+            assert!(m.contains("do not rewrite"), "{m}");
+        }
+
+        #[test]
+        fn an_unmeasured_impact_leaves_the_count_out_rather_than_guessing() {
+            let v = verdict(&Outcome::PendingApproval {
+                approval_id: "a-2".into(),
+                command: "UPDATE".into(),
+                rows: None,
+            });
+            let m = &v.next_steps[0].message;
+            assert!(m.contains("an UPDATE"), "{m}");
+            assert!(!m.contains("would change"), "no count is claimed: {m}");
+        }
+
+        #[test]
+        fn a_refusal_stops_and_carries_the_reason() {
+            let v = verdict(&Outcome::ApprovalDenied {
+                approval_id: "a-3".into(),
+                reason: Some("wrong table".into()),
+            });
+            assert_eq!(v.status, "BLOCKED");
+            assert_eq!(v.error_code, Some("APPROVAL_REJECTED"));
+            assert_eq!(v.next_action(), "stop");
+            assert!(v.next_steps[0].message.contains("wrong table"));
+        }
+
+        #[test]
+        fn an_empty_reason_is_left_out_instead_of_shown_blank() {
+            for r in [None, Some(String::new()), Some("   ".into())] {
+                let v = verdict(&Outcome::ApprovalDenied {
+                    approval_id: "a-4".into(),
+                    reason: r.clone(),
+                });
+                assert!(
+                    !v.next_steps[0].message.contains("They said"),
+                    "{r:?}: {}",
+                    v.next_steps[0].message
+                );
+            }
+        }
+
+        #[test]
+        fn expired_spent_and_stale_all_ask_for_a_new_approval() {
+            for (why, code) in [
+                ("expired", "APPROVAL_EXPIRED"),
+                ("spent", "APPROVAL_EXPIRED"),
+                ("stale", "APPROVAL_STALE"),
+            ] {
+                let v = verdict(&Outcome::ApprovalUnusable {
+                    approval_id: Some("a-5".into()),
+                    why,
+                    changed: Vec::new(),
+                });
+                assert_eq!(v.status, "BLOCKED", "{why}");
+                assert_eq!(v.error_code, Some(code), "{why}");
+                assert_eq!(v.execution_status, "expired", "{why}");
+                assert_eq!(v.next_action(), "request_new_approval", "{why}");
+                assert!(
+                    v.next_steps[0]
+                        .message
+                        .contains("do not change the statement"),
+                    "{why}: {}",
+                    v.next_steps[0].message
+                );
+            }
+        }
+
+        #[test]
+        fn a_stale_approval_names_what_changed() {
+            let v = verdict(&Outcome::ApprovalUnusable {
+                approval_id: None,
+                why: "stale",
+                changed: vec!["ruleset_version".into(), "taint_sources".into()],
+            });
+            let m = &v.next_steps[0].message;
+            assert!(m.contains("ruleset_version, taint_sources"), "{m}");
+            assert!(!m.contains("approval_id"), "none was given: {m}");
+        }
+
+        #[test]
+        fn every_rollback_says_nothing_was_kept() {
+            for why in ["impact_mismatch", "cap_exceeded", "unverifiable"] {
+                let v = verdict(&Outcome::RolledBack {
+                    why,
+                    approved: 3,
+                    actual: Some(9),
+                    bound: "exact",
+                });
+                assert_eq!(v.status, "BLOCKED", "{why}");
+                assert!(
+                    v.next_steps[0].message.contains("Nothing was kept"),
+                    "{why}: {}",
+                    v.next_steps[0].message
+                );
+            }
+        }
+
+        #[test]
+        fn a_cap_is_its_own_error_code_and_a_mismatch_names_both_counts() {
+            let cap = verdict(&Outcome::RolledBack {
+                why: "cap_exceeded",
+                approved: 3,
+                actual: Some(9),
+                bound: "exact",
+            });
+            assert_eq!(cap.error_code, Some("CAP_EXCEEDED"));
+            assert_eq!(cap.execution_status, "cap_exceeded");
+
+            let miss = verdict(&Outcome::RolledBack {
+                why: "impact_mismatch",
+                approved: 3,
+                actual: Some(9),
+                bound: "exact",
+            });
+            assert_eq!(miss.error_code, Some("IMPACT_MISMATCH"));
+            assert_eq!(miss.execution_status, "impact_mismatch");
+            let m = &miss.next_steps[0].message;
+            assert!(m.contains("for 3 rows (exact)"), "{m}");
+            assert!(m.contains("would have changed 9"), "{m}");
+        }
+
+        #[test]
+        fn a_count_the_database_never_reported_is_not_printed_as_zero() {
+            let v = verdict(&Outcome::RolledBack {
+                why: "unverifiable",
+                approved: 3,
+                actual: None,
+                bound: "at_most",
+            });
+            assert_eq!(v.execution_status, "rolled_back");
+            let m = &v.next_steps[0].message;
+            assert!(m.contains("did not report"), "{m}");
+            assert!(!m.contains(" 0 "), "{m}");
+        }
+
+        #[test]
+        fn none_of_them_tells_the_agent_to_try_again() {
+            let all = [
+                Outcome::PendingApproval {
+                    approval_id: "a".into(),
+                    command: "DELETE".into(),
+                    rows: None,
+                },
+                Outcome::ApprovalDenied {
+                    approval_id: "a".into(),
+                    reason: None,
+                },
+                Outcome::ApprovalUnusable {
+                    approval_id: None,
+                    why: "expired",
+                    changed: Vec::new(),
+                },
+                Outcome::RolledBack {
+                    why: "impact_mismatch",
+                    approved: 1,
+                    actual: Some(2),
+                    bound: "exact",
+                },
+            ];
+            for o in &all {
+                let v = verdict(o);
+                assert!(
+                    NEXT_ACTIONS.contains(&v.next_action()),
+                    "{:?} is not in the vocabulary",
+                    v.next_action()
+                );
+                assert!(
+                    !matches!(v.next_action(), "run_as_written" | "fix_and_recheck"),
+                    "{:?} would have the agent retry",
+                    v.next_action()
+                );
+            }
+        }
     }
 
     /// The shared contract: every case of tests/mcp-contract/check-sql-next-steps.json.

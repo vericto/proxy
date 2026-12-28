@@ -336,6 +336,12 @@ pub async fn check(conn: &mut Conn) -> RoleCheck {
                         e.sqlstate
                     ));
                 }
+                // Not reachable: this arm is PostgreSQL.
+                Err(BeginError::Unsupported) => {
+                    return RoleCheck::unverified(
+                        "this database does not open a read-only transaction",
+                    );
+                }
             }
             let limits = ReadLimits {
                 max_rows: 1,

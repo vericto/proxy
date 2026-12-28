@@ -683,13 +683,13 @@ fn input_is_parsed_as_the_contract_says() {
     .unwrap();
     for valid in doc["valid"].as_array().unwrap() {
         assert!(
-            execute::parse_input(valid, &limits, 1 << 20).is_ok(),
+            execute::parse_input(valid, &limits, 1 << 20, false).is_ok(),
             "{valid}"
         );
     }
     for case in doc["invalid"].as_array().unwrap() {
         assert!(
-            execute::parse_input(&case["input"], &limits, 1 << 20).is_err(),
+            execute::parse_input(&case["input"], &limits, 1 << 20, false).is_err(),
             "{}: {}",
             case["why"],
             case["input"]
