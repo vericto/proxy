@@ -59,5 +59,30 @@
       ],
       "read_only": true
     }
+  ],
+  "approvals_only_description": "Listed only when the server has an approvals client (a linked control plane with approvals configured). Without one there is nobody to ask, and a tool that always answered 'unavailable' would teach an agent to retry. openWorldHint is true: the answer comes from the control plane, not from the signed bundle. Added by vericto-proxy 5.3.0 (docs/design/agent-statement-approvals.md).",
+  "approvals_only": [
+    {
+      "name": "sql_approval_status",
+      "required": [
+        "approval_id"
+      ],
+      "read_only": true,
+      "open_world": true,
+      "output_required": [
+        "approval_id",
+        "status",
+        "runnable"
+      ],
+      "statuses": [
+        "pending",
+        "approved",
+        "denied",
+        "expired",
+        "spent",
+        "unknown"
+      ],
+      "notes": "Decides nothing and runs nothing. An approved request still goes back through execute_sql, where the grant is spent and the impact verified; this tool is not a second execution path. An unreachable control plane answers status 'unknown' with next_action 'retry_later', never 'no approval exists': a waiting agent must not read a network failure as a decision."
+    }
   ]
 }

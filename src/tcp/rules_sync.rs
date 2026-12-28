@@ -129,6 +129,13 @@ struct SyncResponse {
     /// whatever it says.
     #[serde(default)]
     mcp_write_tiers_allowed: Option<bool>,
+    /// Which blocks may become approval requests (design "Agent statement
+    /// approvals" §4): the rule codes an approval policy may waive, and
+    /// `require_literal`. Kept as raw JSON and read fail-safe by
+    /// [`Covered::from_sync`](crate::tcp::approvals::Covered::from_sync);
+    /// absent — the state this ships in — means no block is ever offered.
+    #[serde(default)]
+    approvals: Option<serde_json::Value>,
 }
 
 /// What `vericto-proxy mcp` learns from the rule sync (4.21.0): whether a
@@ -142,6 +149,9 @@ pub struct BundleWatch {
     version: arc_swap::ArcSwapOption<String>,
     mcp: arc_swap::ArcSwapOption<serde_json::Value>,
     write_tiers_allowed: std::sync::atomic::AtomicBool,
+    /// Parsed once per bundle, not per block: the TCP path reads it on every
+    /// block it is about to answer.
+    approvals: arc_swap::ArcSwapOption<crate::tcp::approvals::Covered>,
 }
 
 /// Where the bundle in force came from.
@@ -177,17 +187,36 @@ impl BundleWatch {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Which blocks may be asked about (design "Agent statement approvals" §4).
+    /// `None` — absent or malformed section — means none of them.
+    ///
+    /// No caller outside the tests yet: the session's block path is the next
+    /// piece of phase 2, and this lands first so the bundle field and the match
+    /// are settled before the hot path is touched. Until then every block is
+    /// answered exactly as it was.
+    #[allow(dead_code)]
+    pub fn approvals(&self) -> Option<Arc<crate::tcp::approvals::Covered>> {
+        self.approvals.load_full()
+    }
+
     fn record(
         &self,
         source: BundleSource,
         version: &str,
         mcp: Option<serde_json::Value>,
         write_tiers: bool,
+        approvals: Option<serde_json::Value>,
     ) {
         self.version.store(Some(Arc::new(version.to_string())));
         self.mcp.store(mcp.filter(|v| v.is_object()).map(Arc::new));
         self.write_tiers_allowed
             .store(write_tiers, std::sync::atomic::Ordering::Release);
+        self.approvals.store(
+            approvals
+                .as_ref()
+                .and_then(crate::tcp::approvals::Covered::from_sync)
+                .map(Arc::new),
+        );
         let origin = match source {
             BundleSource::Cache => 1,
             BundleSource::Sync => 2,
@@ -199,7 +228,13 @@ impl BundleWatch {
     /// For tests: a bundle in force, as a sync would record it.
     #[cfg(test)]
     pub fn record_for_tests(&self, version: &str, mcp: Option<serde_json::Value>) {
-        self.record(BundleSource::Sync, version, mcp, false);
+        self.record(BundleSource::Sync, version, mcp, false, None);
+    }
+
+    /// For tests: a bundle whose `approvals` section is `approvals`.
+    #[cfg(test)]
+    pub fn record_approvals_for_tests(&self, approvals: Option<serde_json::Value>) {
+        self.record(BundleSource::Sync, "test", None, false, approvals);
     }
 }
 
@@ -445,6 +480,7 @@ fn apply(
     let version = body.version.clone();
     let mcp = body.mcp.clone();
     let write_tiers = body.mcp_write_tiers_allowed == Some(true);
+    let approvals = body.approvals.clone();
     let mode = TelemetryQueryMode::from_api(
         body.policy
             .as_ref()
@@ -478,7 +514,7 @@ fn apply(
     kill_switch.store(blocks.map(Arc::new));
     telemetry_mode.store(Arc::new(mode));
     if let Some(watch) = &policy_rules.watch {
-        watch.record(source, &version, mcp, write_tiers);
+        watch.record(source, &version, mcp, write_tiers, approvals);
     }
     Applied {
         count,
@@ -2471,5 +2507,33 @@ mod tests {
         assert_eq!(mode.as_deref(), Some("mcp"));
         assert!(lang.unwrap().starts_with("cel/1"));
         task.abort();
+    }
+
+    /// The `approvals` section reaches the TCP path through the watch, and an
+    /// absent or useless one leaves the feature off rather than half on.
+    #[test]
+    fn the_bundle_says_which_blocks_may_be_asked_about() {
+        let watch = BundleWatch::default();
+        assert!(
+            watch.approvals().is_none(),
+            "nothing is approvable before a bundle says so"
+        );
+
+        watch.record_approvals_for_tests(Some(serde_json::json!({
+            "rule_codes": ["VERICTO-021", "VERICTO-105"],
+            "require_literal": false
+        })));
+        let covered = watch.approvals().expect("the section was recorded");
+        assert!(covered.covers(["VERICTO-021"]));
+        assert!(
+            !covered.covers(["VERICTO-105"]),
+            "a rule that can never be waived is not covered, whatever the bundle said"
+        );
+        assert!(!covered.require_literal());
+        assert_eq!(covered.len(), 1);
+
+        // A later bundle that drops the section turns the feature back off.
+        watch.record_approvals_for_tests(None);
+        assert!(watch.approvals().is_none());
     }
 }

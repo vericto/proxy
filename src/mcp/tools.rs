@@ -116,6 +116,39 @@ pub fn list(rt: &Runtime) -> Value {
             "annotations": { "title": "Show rule", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }));
     }
+    // Listed only with an approvals client: without one there is nobody to ask,
+    // and a tool that always answers "unavailable" teaches an agent to retry.
+    // `openWorldHint` is true because the answer comes from the control plane,
+    // not from the bundle this server holds.
+    if rt.approvals.is_some()
+        && let Value::Array(t) = &mut tools
+    {
+        t.push(json!({
+            "name": "sql_approval_status",
+            "title": "Approval status",
+            "description": "Whether a person has decided a statement that execute_sql answered with PENDING_APPROVAL. \
+                 Answers pending (with when it expires), approved, denied, expired or spent, and never the statement text. \
+                 Read-only: it decides nothing and runs nothing. When it says approved, call execute_sql again with the same sql, params and approval_id — this tool cannot run the statement for you.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "approval_id": { "type": "string", "minLength": 1, "maxLength": 64, "description": "The approval_id execute_sql returned with PENDING_APPROVAL." }
+                },
+                "required": ["approval_id"]
+            },
+            "outputSchema": open_output(&["approval_id", "status", "runnable"], json!({
+                "approval_id": { "type": "string" },
+                "status": { "type": "string", "enum": ["pending", "approved", "denied", "expired", "spent", "unknown"] },
+                "runnable": { "type": "boolean" },
+                "expires_at": { "type": ["string", "null"] },
+                "reason": { "type": ["string", "null"] },
+                "changed": { "type": "array", "items": { "type": "string" } },
+                "next_action": next_props().0,
+                "next_steps": next_props().1,
+            })),
+            "annotations": { "title": "Approval status", "readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
+        }));
+    }
     tools
 }
 
@@ -530,6 +563,192 @@ pub fn show_rule(rt: &Runtime, args: &Value) -> ToolOutput {
     }
 }
 
+/// `sql_approval_status`: has anyone decided yet?
+///
+/// Read-only by construction — it asks the control plane and reports the answer.
+/// It never runs the statement, and an approved request still has to go back
+/// through `execute_sql`, where the grant is spent and the impact verified
+/// (§9.6, §9.7). Anything else would make this tool a second execution path
+/// with none of those checks.
+///
+/// An unreachable control plane answers `unknown` with `retry_later`, never
+/// "nothing is pending": a waiting agent must not read a network failure as a
+/// decision.
+pub async fn sql_approval_status(rt: &Runtime, args: &Value) -> ToolOutput {
+    use crate::mcp::approvals::Outcome;
+    use crate::mcp::next_steps::{next_steps_text, one};
+
+    let id = args
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if id.is_empty() {
+        return ToolOutput {
+            text: "sql_approval_status needs the approval_id execute_sql returned with PENDING_APPROVAL.".into(),
+            structured: json!({ "error": { "code": "INVALID_INPUT", "message": "approval_id is required" } }),
+            is_error: true,
+        };
+    }
+    let Some(client) = rt.approvals.as_ref() else {
+        // Not reachable through `call` (the tool is not listed without a
+        // client), so this is the belt to that braces.
+        return ToolOutput {
+            text: "This server has no approvals client, so there is nobody to ask.".into(),
+            structured: json!({ "error": { "code": "TIER_NOT_ENABLED", "message": "no approvals client" } }),
+            is_error: true,
+        };
+    };
+
+    let outcome = client.status(id).await;
+    let (status, runnable, step) = match &outcome {
+        Outcome::Pending { expires_at, .. } => (
+            "pending",
+            false,
+            one(
+                "await_approval",
+                format!(
+                    "Nobody has decided approval {id} yet{}. Wait and ask again; do not rewrite the statement to get around it.",
+                    expires_at
+                        .as_deref()
+                        .map(|e| format!(" (it expires at {e})"))
+                        .unwrap_or_default()
+                ),
+                Some("sql_approval_status"),
+                None,
+            ),
+        ),
+        Outcome::Consumed { .. } => (
+            "approved",
+            true,
+            one(
+                "run_as_written",
+                format!(
+                    "Approval {id} is granted. Call execute_sql again with the same sql, the same params and approval_id {id}: the statement runs there, not here."
+                ),
+                Some("execute_sql"),
+                None,
+            ),
+        ),
+        Outcome::Denied { reason, .. } => (
+            "denied",
+            false,
+            one(
+                "stop",
+                format!(
+                    "Approval {id} was denied{}. Stop: tell the user, and do not open another request for the same statement.",
+                    reason
+                        .as_deref()
+                        .map(|r| format!(" ({r})"))
+                        .unwrap_or_default()
+                ),
+                None,
+                None,
+            ),
+        ),
+        Outcome::Expired { .. } => (
+            "expired",
+            false,
+            one(
+                "request_new_approval",
+                format!(
+                    "Approval {id} ran out of time before anyone decided it. Call execute_sql again to open a new request."
+                ),
+                Some("execute_sql"),
+                None,
+            ),
+        ),
+        Outcome::Stale { changed, .. } => (
+            "expired",
+            false,
+            one(
+                "request_new_approval",
+                format!(
+                    "Approval {id} no longer matches what the approver saw ({}). Call execute_sql again to open a new request.",
+                    if changed.is_empty() {
+                        "it changed".to_string()
+                    } else {
+                        changed.join(", ")
+                    }
+                ),
+                Some("execute_sql"),
+                None,
+            ),
+        ),
+        Outcome::Spent { .. } => (
+            "spent",
+            false,
+            one(
+                "request_new_approval",
+                format!(
+                    "Approval {id} was already used, or was approved where nothing can be run with it. Call execute_sql again to open a new request."
+                ),
+                Some("execute_sql"),
+                None,
+            ),
+        ),
+        Outcome::None => (
+            "unknown",
+            false,
+            one(
+                "request_new_approval",
+                format!(
+                    "No approval {id} exists. Call execute_sql with the statement to open a request."
+                ),
+                Some("execute_sql"),
+                None,
+            ),
+        ),
+        Outcome::Unavailable { .. } => (
+            "unknown",
+            false,
+            one(
+                "retry_later",
+                format!(
+                    "The control plane could not be asked about approval {id}. Ask again in a moment; this is not a decision."
+                ),
+                Some("sql_approval_status"),
+                None,
+            ),
+        ),
+    };
+
+    let changed = match &outcome {
+        Outcome::Stale { changed, .. } => changed.clone(),
+        _ => Vec::new(),
+    };
+    let reason = match &outcome {
+        Outcome::Denied { reason, .. } => reason.clone(),
+        Outcome::Unavailable { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    let expires_at = match &outcome {
+        Outcome::Pending { expires_at, .. } => expires_at.clone(),
+        _ => None,
+    };
+    let steps = vec![step];
+
+    ToolOutput {
+        text: format!(
+            "Approval {id}: {status}.\n{}",
+            next_steps_text(&steps, true).join("\n")
+        ),
+        structured: json!({
+            "approval_id": id,
+            "status": status,
+            "runnable": runnable,
+            "expires_at": expires_at,
+            "reason": reason,
+            "changed": changed,
+            "next_action": steps[0].action,
+            "next_steps": steps,
+        }),
+        // Not an error: "pending" and "denied" are answers, and isError would
+        // make a client retry the call instead of reading them.
+        is_error: false,
+    }
+}
+
 /// Runs one tool; `None` for a tool this server does not have.
 pub async fn call(
     rt: &Arc<Runtime>,
@@ -549,6 +768,7 @@ pub async fn call(
         "whoami" => whoami(rt, caller),
         "list_rules" if rt.linked => list_rules(rt),
         "show_rule" if rt.linked => show_rule(rt, args),
+        "sql_approval_status" if rt.approvals.is_some() => sql_approval_status(rt, args).await,
         _ => return None,
     })
 }

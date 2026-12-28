@@ -235,6 +235,7 @@ impl Runtime {
     pub fn access(&self) -> crate::mcp::next_steps::ProxyAccess {
         crate::mcp::next_steps::ProxyAccess {
             linked: self.linked,
+            approvals: self.approvals.is_some(),
         }
     }
 

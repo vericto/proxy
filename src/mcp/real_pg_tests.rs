@@ -65,6 +65,10 @@ impl RealDb {
                (11, 2, NULL, NULL, NULL, NULL, NULL, 'NaN', NULL);
              INSERT INTO app.orders SELECT g, 1, g, now(), NULL, NULL, NULL, NULL, g FROM generate_series(100, 400) g;
              CREATE FUNCTION app.sneaky_write() RETURNS int LANGUAGE sql VOLATILE AS $$ INSERT INTO app.audit_log VALUES (1) RETURNING 1 $$;
+             CREATE TABLE app.stock (id int8 PRIMARY KEY, n int4 NOT NULL);
+             INSERT INTO app.stock SELECT g, 10 FROM generate_series(1, 5) g;
+             CREATE TABLE app.locked (id int8 PRIMARY KEY, n int4 NOT NULL);
+             INSERT INTO app.locked VALUES (1, 1);
              GRANT USAGE ON SCHEMA app TO {role};
              GRANT SELECT ON ALL TABLES IN SCHEMA app TO {role};
              GRANT INSERT ON app.audit_log TO {role};
@@ -91,6 +95,37 @@ impl RealDb {
                 ..Default::default()
             },
         )
+    }
+
+    /// Lets the role write `app.stock` — and only that table. Granted per test
+    /// rather than in the fixture, so every other test keeps the read-only
+    /// role its own assertions are about.
+    async fn grant_stock_writes(&self) {
+        let mut direct = self.admin.clone();
+        direct.dbname(&self.db);
+        connect(&direct)
+            .await
+            .batch_execute(&format!(
+                "GRANT INSERT, UPDATE, DELETE, TRUNCATE ON app.stock TO {}",
+                self.role
+            ))
+            .await
+            .unwrap();
+    }
+
+    /// `app.stock` as the database actually holds it, read through the admin
+    /// connection — never through the runtime under test, so a transaction
+    /// that was rolled back cannot be mistaken for one that committed.
+    async fn stock(&self) -> Vec<i32> {
+        let mut direct = self.admin.clone();
+        direct.dbname(&self.db);
+        let c = connect(&direct).await;
+        c.query("SELECT n FROM app.stock ORDER BY id", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
     }
 
     async fn audit_rows(&self) -> i64 {
@@ -481,5 +516,332 @@ async fn real_mcp_the_role_check_sees_writes() {
     let c = crate::mcp::readonly::check_pool(&rt.pool).await;
     assert!(c.read_only(), "{c:?}");
     assert!(c.notice().is_none());
+    db.drop().await;
+}
+
+// ── §9.7: the preview and the verified execution, against a real database ────
+//
+// These call `run_preview` and `run_approved` directly rather than going
+// through `execute_sql`: the tiers above `read` are shut at Gate W (§9.11), so
+// the tool path cannot reach them, and what needs a real database is not the
+// routing but the transaction itself — whether PostgreSQL kept the rows. Every
+// assertion about what was kept reads the table through the admin connection,
+// so a ROLLBACK cannot pass for a COMMIT.
+
+use crate::mcp::execute::{Ran, run_approved, run_preview};
+use crate::mcp::impact::{Bound, Impact};
+
+/// Why a run produced no outcome, in words. `Ran` deliberately has no `Debug`:
+/// it carries the rows, and a panic message is not a place to print them.
+fn why_not(ran: &Ran) -> &'static str {
+    match ran {
+        Ran::Done(_) => "it did run",
+        Ran::Unavailable { .. } => "the database was unavailable",
+        Ran::Killed(_) => "the kill switch stopped it",
+    }
+}
+
+/// The affected-row count the statement reported, or `None` when the tag
+/// carries no count.
+fn tag_rows(ran: &Ran) -> Option<u64> {
+    match ran {
+        Ran::Done(o) => {
+            assert!(o.error.is_none(), "the statement failed: {:?}", o.error);
+            o.command_tag
+                .as_deref()
+                .and_then(crate::mcp::impact::rows_from_tag)
+        }
+        other => panic!("the statement did not run: {}", why_not(other)),
+    }
+}
+
+#[tokio::test]
+async fn a_preview_measures_the_rows_and_keeps_none_of_them() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    let ran = run_preview(
+        &rt,
+        &caller,
+        "UPDATE app.stock SET n = n + 1 WHERE n < 100",
+        &[],
+        &limits,
+    )
+    .await;
+
+    assert_eq!(tag_rows(&ran), Some(5), "the preview measures every row");
+    assert_eq!(
+        db.stock().await,
+        vec![10, 10, 10, 10, 10],
+        "a preview is rolled back: nothing it measured may survive it"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_preview_does_not_read_the_rows_back() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    // RETURNING would hand back the data of rows nobody has approved reading.
+    let ran = run_preview(
+        &rt,
+        &caller,
+        "UPDATE app.stock SET n = n + 1 WHERE id = 1 RETURNING id, n",
+        &[],
+        &limits,
+    )
+    .await;
+
+    match &ran {
+        Ran::Done(o) => assert!(o.rows.is_empty(), "a preview showed {} rows", o.rows.len()),
+        other => panic!("the statement did not run: {}", why_not(other)),
+    }
+    assert_eq!(db.stock().await, vec![10, 10, 10, 10, 10]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn an_exact_count_that_matches_is_committed() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    let v = run_approved(
+        &rt,
+        &caller,
+        "UPDATE app.stock SET n = n + 1 WHERE n < 100",
+        &[],
+        limits.max_rows,
+        limits.statement_timeout_ms,
+        &limits,
+        (5, Bound::Exact, u64::from(limits.max_rows)),
+    )
+    .await;
+
+    assert_eq!(v.impact, Some(Impact::Commit));
+    assert_eq!(
+        db.stock().await,
+        vec![11, 11, 11, 11, 11],
+        "the approved statement was kept"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_count_above_an_exact_approval_is_rolled_back() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    // The approver saw two rows; five rows match the WHERE by the time it runs.
+    let v = run_approved(
+        &rt,
+        &caller,
+        "UPDATE app.stock SET n = 0 WHERE n < 100",
+        &[],
+        limits.max_rows,
+        limits.statement_timeout_ms,
+        &limits,
+        (2, Bound::Exact, u64::from(limits.max_rows)),
+    )
+    .await;
+
+    assert_eq!(
+        v.impact,
+        Some(Impact::Mismatch {
+            approved: 2,
+            actual: 5,
+            bound: Bound::Exact
+        })
+    );
+    assert_eq!(
+        db.stock().await,
+        vec![10, 10, 10, 10, 10],
+        "the data changed after the approval, so nothing may be kept"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_count_below_an_exact_approval_is_rolled_back_too() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    // Fewer rows than approved is drift as much as more rows are: the approver
+    // agreed to an effect on five rows, and this is not that effect.
+    let v = run_approved(
+        &rt,
+        &caller,
+        "DELETE FROM app.stock WHERE id <= 2",
+        &[],
+        limits.max_rows,
+        limits.statement_timeout_ms,
+        &limits,
+        (5, Bound::Exact, u64::from(limits.max_rows)),
+    )
+    .await;
+
+    assert_eq!(
+        v.impact,
+        Some(Impact::Mismatch {
+            approved: 5,
+            actual: 2,
+            bound: Bound::Exact
+        })
+    );
+    assert_eq!(db.stock().await.len(), 5, "nothing was deleted");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn at_most_commits_a_smaller_count() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    let v = run_approved(
+        &rt,
+        &caller,
+        "DELETE FROM app.stock WHERE id <= 2",
+        &[],
+        limits.max_rows,
+        limits.statement_timeout_ms,
+        &limits,
+        (5, Bound::AtMost, u64::from(limits.max_rows)),
+    )
+    .await;
+
+    assert_eq!(v.impact, Some(Impact::Commit));
+    assert_eq!(db.stock().await, vec![10, 10, 10], "two rows were deleted");
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_count_over_the_cap_is_rolled_back_whatever_the_approval_said() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    // The approver agreed to five rows; the workspace's own ceiling is three,
+    // and an approver cannot raise it.
+    let v = run_approved(
+        &rt,
+        &caller,
+        "UPDATE app.stock SET n = n + 1 WHERE n < 100",
+        &[],
+        limits.max_rows,
+        limits.statement_timeout_ms,
+        &limits,
+        (5, Bound::Exact, 3),
+    )
+    .await;
+
+    assert_eq!(v.impact, Some(Impact::CapExceeded { cap: 3, actual: 5 }));
+    assert_eq!(db.stock().await, vec![10, 10, 10, 10, 10]);
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_statement_with_no_row_count_commits_nothing() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    // TRUNCATE reports `TRUNCATE TABLE`: it empties the table and says nothing
+    // about how many rows it took, so its effect cannot be checked against the
+    // number the approver agreed to. An unverifiable write is not an approved
+    // write, however successful the statement was.
+    let v = run_approved(
+        &rt,
+        &caller,
+        "TRUNCATE app.stock",
+        &[],
+        limits.max_rows,
+        limits.statement_timeout_ms,
+        &limits,
+        (5, Bound::Exact, u64::from(limits.max_rows)),
+    )
+    .await;
+
+    assert!(
+        matches!(v.ran, Ran::Done(_)),
+        "the statement never reached the database: {}",
+        why_not(&v.ran)
+    );
+    assert_eq!(v.impact, Some(Impact::Unverifiable));
+    assert_eq!(
+        db.stock().await,
+        vec![10, 10, 10, 10, 10],
+        "a statement whose effect could not be verified was committed"
+    );
+    db.drop().await;
+}
+
+#[tokio::test]
+async fn a_statement_the_database_refuses_keeps_nothing() {
+    let db = real_db!();
+    db.grant_stock_writes().await;
+    let (rt, _) = db.runtime(Shared::built_in());
+    let caller = fake_pg::caller(&rt);
+    let limits = rt.limits();
+
+    // The role has no UPDATE on app.locked. The database refuses the statement,
+    // and the transaction still has to end without keeping anything.
+    let v = run_approved(
+        &rt,
+        &caller,
+        "UPDATE app.locked SET n = 2",
+        &[],
+        limits.max_rows,
+        limits.statement_timeout_ms,
+        &limits,
+        (1, Bound::Exact, u64::from(limits.max_rows)),
+    )
+    .await;
+
+    match &v.ran {
+        Ran::Done(o) => assert!(
+            o.error.is_some(),
+            "the database accepted a statement the role has no privilege for"
+        ),
+        other => panic!(
+            "the statement never reached the database: {}",
+            why_not(other)
+        ),
+    }
+    assert_ne!(
+        v.impact,
+        Some(Impact::Commit),
+        "a refused statement committed"
+    );
+    let mut direct = db.admin.clone();
+    direct.dbname(&db.db);
+    let n: i32 = connect(&direct)
+        .await
+        .query_one("SELECT n FROM app.locked WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(n, 1, "the refused statement changed the row anyway");
     db.drop().await;
 }

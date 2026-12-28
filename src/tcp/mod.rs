@@ -8,6 +8,7 @@
 //! query passes through the AST evaluation engine before reaching the real
 //! database.
 
+pub mod approvals;
 #[cfg(test)]
 mod article_claims_tests;
 pub mod bundle_signature;
