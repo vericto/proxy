@@ -1693,3 +1693,107 @@ async fn the_readme_demo_is_what_the_proxy_does() {
         );
     }
 }
+
+/// A proxy that will try to ask a person about a block, against a control plane
+/// that is not there: port 1 refuses at once, so the round trip fails inside the
+/// client's one-second budget without any wait.
+///
+/// `approvals` is the bundle's section verbatim, so these tests exercise the same
+/// path a sync does: the section is parsed by the watch, read on the block, and
+/// what comes back lands in the client's error message.
+async fn session_with_approvals(approvals: serde_json::Value) -> (TcpStream, FakePg) {
+    let pg = fake_pg().await;
+    let mut cfg = proxy_config(pg.addr);
+    let watch = Arc::new(crate::tcp::rules_sync::BundleWatch::default());
+    watch.record_approvals_for_tests(Some(approvals));
+    cfg.approvals = Some(Arc::new(crate::tcp::approvals::Runtime::new(
+        Arc::clone(&watch),
+        crate::mcp::approvals::Endpoint {
+            api_url: "http://127.0.0.1:1".to_string(),
+            api_key: "k".to_string(),
+        },
+        "00000000-0000-0000-0000-000000000001".to_string(),
+    )));
+    let proxy = spawn_proxy(Arc::new(cfg)).await;
+    let mut s = TcpStream::connect(proxy).await.unwrap();
+    start_session(&mut s).await;
+    (s, pg)
+}
+
+/// The block's message, and the ReadyForQuery status after it.
+async fn block_text(s: &mut TcpStream, sql: &str) -> (String, u8) {
+    s.write_all(&pg_query(sql)).await.unwrap();
+    s.flush().await.unwrap();
+    let first = read_pg(s).await;
+    let (sqlstate, message) = pg_error(&first.body);
+    assert_eq!((first.tag, sqlstate.as_str()), (b'E', "42501"), "{sql}");
+    let z = read_pg(s).await;
+    assert_eq!(z.tag, b'Z');
+    (message, z.body[0])
+}
+
+#[tokio::test]
+async fn a_covered_block_tells_the_client_a_person_was_asked_about() {
+    // Covering by class defers every block to the control plane, which is the
+    // widest the pre-filter goes — and the point: wide costs a round trip, narrow
+    // would refuse a block a policy covered.
+    let (mut s, mut pg) =
+        session_with_approvals(serde_json::json!({ "rule_classes": ["destructive"] })).await;
+    let (message, status) = block_text(&mut s, DANGEROUS).await;
+
+    assert!(
+        message.contains("Vericto blocked this query"),
+        "the block it always was: {message}"
+    );
+    assert!(
+        message.contains("could not be asked"),
+        "the client is told the asking failed, not that nothing was pending: {message}"
+    );
+    assert_eq!(status, b'I', "the session is not left in a transaction");
+    while let Ok(sql) = pg.statements.try_recv() {
+        assert_ne!(
+            sql, DANGEROUS,
+            "a statement somebody was asked about still never reaches the database"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_block_no_policy_covers_is_answered_exactly_as_before() {
+    // A section that covers one unrelated code, by code only: the statement broke
+    // something else, so nobody is asked and the message gains nothing.
+    let (mut s, _pg) =
+        session_with_approvals(serde_json::json!({ "rule_codes": ["VERICTO-999"] })).await;
+    let (message, status) = block_text(&mut s, DANGEROUS).await;
+    assert!(message.contains("Vericto blocked this query"), "{message}");
+    assert!(
+        !message.contains("person") && !message.contains("approval"),
+        "nothing was asked, so nothing is said: {message}"
+    );
+    assert_eq!(status, b'I');
+}
+
+#[tokio::test]
+async fn a_bind_value_nobody_saw_is_not_asked_about() {
+    // §6.2 through the real extended protocol: a Parse carries placeholders, so
+    // under require_literal (the default) the block is answered as it always was.
+    let (mut s, _pg) =
+        session_with_approvals(serde_json::json!({ "rule_classes": ["destructive"] })).await;
+    let mut parse = Vec::new();
+    parse.extend_from_slice(b"\0");
+    parse.extend_from_slice(DANGEROUS.as_bytes());
+    parse.extend_from_slice(b"\0\0\0");
+    let mut pipeline = msg(b'P', &parse);
+    pipeline.extend(msg(b'S', b""));
+    s.write_all(&pipeline).await.unwrap();
+    s.flush().await.unwrap();
+    let e = read_pg(&mut s).await;
+    let (sqlstate, message) = pg_error(&e.body);
+    assert_eq!((e.tag, sqlstate.as_str()), (b'E', "42501"));
+    assert!(
+        !message.contains("person"),
+        "nobody can approve values nobody read: {message}"
+    );
+    let z = read_pg(&mut s).await;
+    assert_eq!(z.tag, b'Z');
+}

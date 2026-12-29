@@ -190,11 +190,8 @@ impl BundleWatch {
     /// Which blocks may be asked about (design "Agent statement approvals" §4).
     /// `None` — absent or malformed section — means none of them.
     ///
-    /// No caller outside the tests yet: the session's block path is the next
-    /// piece of phase 2, and this lands first so the bundle field and the match
-    /// are settled before the hot path is touched. Until then every block is
-    /// answered exactly as it was.
-    #[allow(dead_code)]
+    /// Read by the session's block path on every block it is about to answer,
+    /// which is why the section is parsed here, once per bundle.
     pub fn approvals(&self) -> Option<Arc<crate::tcp::approvals::Covered>> {
         self.approvals.load_full()
     }
@@ -211,12 +208,27 @@ impl BundleWatch {
         self.mcp.store(mcp.filter(|v| v.is_object()).map(Arc::new));
         self.write_tiers_allowed
             .store(write_tiers, std::sync::atomic::Ordering::Release);
-        self.approvals.store(
-            approvals
-                .as_ref()
-                .and_then(crate::tcp::approvals::Covered::from_sync)
-                .map(Arc::new),
-        );
+        let covered = approvals
+            .as_ref()
+            .and_then(crate::tcp::approvals::Covered::from_sync);
+        // Logged on a change, not on every poll: the syncer is the only writer,
+        // so comparing with what is there needs no lock. Operators ask "can this
+        // workspace have approvals at all", and this is where that is answered.
+        let before = self.approvals.load_full();
+        if before.as_deref() != covered.as_ref() {
+            match &covered {
+                Some(c) => tracing::info!(
+                    rule_codes = c.len(),
+                    by_class = c.defers_to_control_plane(),
+                    require_literal = c.require_literal(),
+                    "A person may be asked about blocks this bundle covers"
+                ),
+                None => tracing::info!(
+                    "No block may be asked about: the bundle publishes no approval coverage"
+                ),
+            }
+        }
+        self.approvals.store(covered.map(Arc::new));
         let origin = match source {
             BundleSource::Cache => 1,
             BundleSource::Sync => 2,

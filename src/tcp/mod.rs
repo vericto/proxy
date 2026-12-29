@@ -172,6 +172,7 @@ pub async fn run_pg_proxy(
     telemetry_mode: SharedTelemetryMode,
     policy_rules: SharedPolicyRules,
     telemetry: Option<TelemetrySink>,
+    approvals: Option<Arc<crate::tcp::approvals::Runtime>>,
 ) -> std::io::Result<()> {
     // Resolve client→proxy TLS once at startup. Fail fast if require mode is set
     // without a usable certificate/key, rather than per connection.
@@ -230,6 +231,7 @@ pub async fn run_pg_proxy(
         trivial_fast_path: opts.trivial_fast_path,
         policy_rules: policy_runtime(&opts, policy_rules),
         cancel_keys: Default::default(),
+        approvals,
     });
 
     let addr = format!("0.0.0.0:{}", opts.listen_port);
@@ -274,6 +276,7 @@ pub async fn run_mysql_proxy(
     telemetry_mode: SharedTelemetryMode,
     policy_rules: SharedPolicyRules,
     telemetry: Option<TelemetrySink>,
+    approvals: Option<Arc<crate::tcp::approvals::Runtime>>,
 ) -> std::io::Result<()> {
     // Optional client→proxy TLS acceptor (same as the PG path).
     let client_tls_acceptor = match opts.client_tls {
@@ -328,6 +331,7 @@ pub async fn run_mysql_proxy(
         trivial_fast_path: opts.trivial_fast_path,
         policy_rules: policy_runtime(&opts, policy_rules),
         cancel_keys: Default::default(),
+        approvals,
     });
 
     let addr = format!("0.0.0.0:{}", opts.listen_port);
@@ -578,6 +582,7 @@ mod tests {
                         mode,
                         Default::default(),
                         None,
+                        None,
                     )
                     .await
                 }
@@ -590,6 +595,7 @@ mod tests {
                         Default::default(),
                         mode,
                         Default::default(),
+                        None,
                         None,
                     )
                     .await

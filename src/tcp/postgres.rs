@@ -84,6 +84,11 @@ pub struct PgProxyConfig {
     /// The `BackendKeyData` relayed to each open Postgres session: a
     /// `CancelRequest` is forwarded only for one of them (4.16.1).
     pub cancel_keys: Arc<crate::tcp::cancel::CancelRegistry>,
+    /// Statement approvals (design "Agent statement approvals" §4, phase 2):
+    /// which blocks a person may be asked about, and the client that asks.
+    /// `None` — no control-plane link, or no `VERICTO_DATABASE_ID` — blocks
+    /// exactly as every release before this one did.
+    pub approvals: Option<Arc<crate::tcp::approvals::Runtime>>,
 }
 
 /// Where the TCP proxy pushes evaluation telemetry (non-blocking).
@@ -2582,6 +2587,7 @@ mod tests {
             trivial_fast_path: true,
             policy_rules: Default::default(),
             cancel_keys: Default::default(),
+            approvals: None,
         })
     }
 

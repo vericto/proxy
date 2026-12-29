@@ -102,6 +102,12 @@ pub struct BlockContext<'a> {
     /// rule, path and suggestion: the kill switch's message (VERICTO-105), which
     /// the control plane writes and every path returns verbatim.
     pub message: Option<&'a str>,
+    /// A sentence appended to whichever message the two fields above produce:
+    /// that a person was asked about this statement, or what they decided
+    /// (design "Agent statement approvals" §4). Appended rather than replacing,
+    /// because the agent still needs the rule code to understand the refusal —
+    /// and the refusal is what this is, on every answer.
+    pub approval: Option<&'a str>,
     pub kind: QueryKind,
     /// Sequence id of the blocked message (MySQL needs command_seq + 1 for the
     /// reply; Postgres ignores this).

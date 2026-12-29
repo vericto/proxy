@@ -208,6 +208,10 @@ impl WireProtocol for PostgresProtocol {
             Some(m) => m.to_string(),
             None => block_message(ctx.rule_code, ctx.ast_node_path, ctx.suggested_safe_query),
         };
+        let message = match ctx.approval {
+            Some(note) => format!("{message}. {note}"),
+            None => message,
+        };
         let err = build_error_response(SQLSTATE_INSUFFICIENT_PRIVILEGE, &message);
         match ctx.kind {
             QueryKind::Simple => {
@@ -243,5 +247,58 @@ pub fn block_message(rule_code: &str, ast_node_path: &str, suggestion: Option<&s
     match suggestion {
         Some(s) => format!("{base}. Suggestion: {s}"),
         None => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_approval_note_is_added_to_the_block_and_never_replaces_it() {
+        let resp = PostgresProtocol.build_block_response(&BlockContext {
+            rule_code: "VERICTO-001",
+            ast_node_path: "DeleteStmt",
+            suggested_safe_query: Some("DELETE FROM t WHERE id = 1"),
+            message: None,
+            approval: Some("A person has been asked."),
+            kind: QueryKind::Simple,
+            client_seq: 0,
+            tx: None,
+        });
+        let text = String::from_utf8_lossy(&resp.bytes).to_string();
+        assert!(
+            text.contains("VERICTO-001"),
+            "the agent still needs the rule code: {text}"
+        );
+        assert!(
+            text.contains("Suggestion: DELETE FROM t WHERE id = 1"),
+            "{text}"
+        );
+        assert!(text.contains("A person has been asked."), "{text}");
+        // Still a refusal: the note changes the words, not the answer.
+        assert!(text.contains(SQLSTATE_INSUFFICIENT_PRIVILEGE), "{text}");
+    }
+
+    #[test]
+    fn the_kill_switch_message_still_wins_over_the_built_wording() {
+        // VERICTO-105 is never approvable, so the two never meet in the session;
+        // the override is asserted here so a later caller cannot quietly lose it.
+        let resp = PostgresProtocol.build_block_response(&BlockContext {
+            rule_code: "VERICTO-105",
+            ast_node_path: "KillSwitch",
+            suggested_safe_query: None,
+            message: Some("Your access was suspended by an administrator."),
+            approval: None,
+            kind: QueryKind::Simple,
+            client_seq: 0,
+            tx: None,
+        });
+        let text = String::from_utf8_lossy(&resp.bytes).to_string();
+        assert!(text.contains("Your access was suspended by an administrator."));
+        assert!(
+            !text.contains("AST node"),
+            "the built wording leaked: {text}"
+        );
     }
 }

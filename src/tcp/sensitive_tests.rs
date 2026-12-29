@@ -107,6 +107,7 @@ pub(super) fn config_with(
         trivial_fast_path: true,
         policy_rules: Default::default(),
         cancel_keys: Default::default(),
+        approvals: None,
     });
     (cfg, queue)
 }
@@ -922,6 +923,7 @@ fn a_vericto_086_block_on_postgres_is_42501() {
         ast_node_path: "LexicalDivergence > MySQL may read this text differently (…)",
         suggested_safe_query: None,
         message: None,
+        approval: None,
         kind: crate::tcp::protocol::QueryKind::Simple,
         client_seq: 0,
         tx: None,
