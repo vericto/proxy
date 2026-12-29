@@ -219,6 +219,10 @@ async fn run() {
     let mut shutdown_flush: Option<ShutdownFlush> = None;
     let mut metrics_stats: Option<telemetry::heartbeat::StatsSource> = None;
     let mut bundle_verifier: Option<Arc<tcp::bundle_signature::BundleVerifier>> = None;
+    // Statement approvals (design "Agent statement approvals" §4, phase 2). Only
+    // with a control-plane link and a database id: without the first there is
+    // nobody to ask, without the second no row to ask against.
+    let mut approvals: Option<Arc<tcp::approvals::Runtime>> = None;
     let telemetry_sink = match control_plane {
         Some(mut cp) => {
             // One spool directory per proxy on a shared volume (4.12.0,
@@ -371,10 +375,24 @@ async fn run() {
             let sync_kill_switch = kill_switch.clone();
             let sync_telemetry_mode = telemetry_mode.clone();
             let sync_readiness = readiness.clone();
+            // What the syncer records about each bundle it applies. The TCP path
+            // reads one thing from it: which blocks a person may be asked about.
+            let watch = Arc::new(crate::tcp::rules_sync::BundleWatch::default());
+            approvals = tcp_opts.database_id.clone().map(|database_id| {
+                Arc::new(tcp::approvals::Runtime::new(
+                    Arc::clone(&watch),
+                    crate::mcp::approvals::Endpoint {
+                        api_url: cp.api_url.trim_end_matches('/').to_string(),
+                        api_key: cp.api_key.clone(),
+                    },
+                    database_id,
+                ))
+            });
             let sync_policy_rules = crate::tcp::rules_sync::PolicyRulesSync {
                 mode: tcp_opts.policy_rules,
                 bundle: policy_rules.clone(),
                 verifier: bundle_verifier.clone(),
+                watch: Some(watch),
                 ..Default::default()
             };
             tokio::spawn(async move {
@@ -486,6 +504,7 @@ async fn run() {
                     telemetry_mode,
                     policy_rules,
                     telemetry_sink,
+                    approvals,
                 )
                 .await
             }
@@ -499,6 +518,7 @@ async fn run() {
                     telemetry_mode,
                     policy_rules,
                     telemetry_sink,
+                    approvals,
                 )
                 .await
             }

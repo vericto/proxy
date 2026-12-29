@@ -7,6 +7,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.3.0] - 2026-12-28
+
+**Statement approvals.** A statement a rule refuses can now become a request a
+person in the workspace answers, on both paths the proxy serves: the MCP
+`execute_sql` tool and the TCP proxy. Nothing in this release can let a statement
+run that the rules refuse — **Gate W** (`MCP_WRITE_TIERS_ALLOWED = false`) keeps
+the write tiers unreachable, and the control plane refuses to put a workspace in
+`enforce` mode, so no grant this release can open is ever spendable. What ships is
+the asking, the wording the agent reads, and the fail-closed machinery around it.
+
+### Added
+
+- **Tiers above `read` run through a human approval (MCP mode).** The tool spends
+  the grant before anything runs, previews the impact inside a rolled-back
+  transaction to open the request, and commits only when the row count matches
+  what the approver bound the grant to. Every failure path refuses: a missing
+  grant, a spent grant, a row count that moved, an unreachable control plane. Gate
+  W keeps the whole path unreachable in this release.
+- **An approval status tool**, so an agent that was told to wait can ask where the
+  request stands without re-sending the statement.
+- **A TCP block can tell the client that a person was asked.** On the one block
+  path that follows rule evaluation, the proxy consumes any decision already made
+  for those exact bytes and, only when none exists, opens a policy request. The
+  note is **appended to the block message, never substituted for it**: the agent
+  still needs the rule code, and the wording tells it to wait for the decision
+  rather than rephrase the statement, because a rephrased statement is a different
+  statement and no approval covers it. The other six block paths — kill switch,
+  prepared-statement refresh, access control, session context, oversize statement,
+  rewrite the protocol cannot carry — are never asked about: none of them is a
+  person's to waive.
+- **An approvals section in the policy bundle**, used as a pre-filter only: it
+  tells the proxy which rule codes a workspace could ever be asked about, so a
+  block no policy covers is answered exactly as before with no control-plane call.
+  Coverage alone releases nothing — `VERICTO-105`, `VERICTO-087` and `VERICTO-085`
+  are never approvable, and the control plane re-checks every request. A block
+  whose only evidence is a bind value the proxy never saw is not asked about,
+  because the approver would be shown a statement whose values nobody can see.
+
+### Changed
+
+- **`run_pg_proxy` / `run_mysql_proxy` take an approvals runtime**, built only when
+  a control plane and a database id are both configured. Without them the proxies
+  behave exactly as in 5.2.3.
+
 ## [5.2.3] - 2026-12-24
 
 **The release that clears the glibc advisories from the running proxies.** The
@@ -3537,7 +3581,8 @@ the service now targets the rebranded engine.
 - Optional control-plane link: ruleset hot-sync and telemetry reporting.
 - `/health` and `/metrics` (p50/p99 latency) endpoints.
 
-[Unreleased]: https://github.com/vericto/proxy/compare/v5.2.3...HEAD
+[Unreleased]: https://github.com/vericto/proxy/compare/v5.3.0...HEAD
+[5.3.0]: https://github.com/vericto/proxy/compare/v5.2.3...v5.3.0
 [5.2.3]: https://github.com/vericto/proxy/compare/v5.2.2...v5.2.3
 [5.2.2]: https://github.com/vericto/proxy/compare/v5.2.1...v5.2.2
 [5.2.1]: https://github.com/vericto/proxy/compare/v5.2.0...v5.2.1

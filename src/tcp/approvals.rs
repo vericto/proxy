@@ -15,16 +15,29 @@
 //! principals: a malformed section leaves the feature off rather than failing
 //! the sync, because the same bundle carries the rules that do the blocking.
 //!
-//! Nothing outside the tests calls this yet. The session's block path — the
-//! `sha256`, the consume round trip and the `PENDING_APPROVAL` answer — is the
-//! next piece of phase 2; this lands first so the bundle field and the match
-//! are settled before the hot path is touched, and until then every block is
-//! answered exactly as it was.
-#![allow(dead_code)]
+//! ## The section is a pre-filter, and only a pre-filter
+//!
+//! A bundle is signature-checked only with policy rules on (4.16.0) or in `mcp`
+//! mode, so on a plain TCP deployment this section arrives unverified. That is
+//! acceptable for exactly one reason: coverage cannot release anything. The
+//! widest possible forgery makes a block cost one authenticated round trip to
+//! the control plane, which then answers from the policy row — and a narrowed
+//! one leaves the block answered as it always was. Nothing here is permission.
+//!
+//! ## Nothing here lets a statement run
+//!
+//! [`Runtime::ask`] records that a person was asked and returns the sentence the
+//! client is told. The statement is refused on every path, including the one
+//! where the control plane says it was approved: spending a grant needs
+//! `policy_mode = enforce`, which the control plane still refuses to set.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use serde_json::Value;
+
+use crate::mcp::approvals::{ConsumeRequest, Identity, OpenPolicyRequest, Outcome, Presented};
+use crate::tcp::rules_sync::BundleWatch;
 
 /// Rules no approval may ever waive, whatever a policy says.
 ///
@@ -180,6 +193,223 @@ pub fn statement_hash(bytes: &[u8]) -> String {
     crate::mcp::identity::sha256_hex(bytes)
 }
 
+/// The block a person might be asked about, as the session knows it.
+#[derive(Debug, Clone)]
+pub struct Blocked<'a> {
+    /// The exact bytes that would have run, after any rewrite.
+    pub statement: &'a str,
+    /// `postgres` | `mysql`.
+    pub dialect: &'static str,
+    /// The database user the session authenticated as. `None` — a block before
+    /// the session has a user — is never asked about: a request with nobody to
+    /// bind it to is a request nobody can decide.
+    pub db_user: Option<&'a str>,
+    /// Every rule the statement broke, winner first.
+    pub rule_codes: Vec<String>,
+    /// False when the values travelled as bind parameters, which on the wire
+    /// means a Parse the proxy evaluated with placeholders: nobody has seen the
+    /// values, so nobody can approve *those* values (§6.2).
+    pub parameters_visible: bool,
+}
+
+/// Every rule a blocked statement broke, winner first.
+///
+/// The engine's reported violations are the set, and the winning code is added
+/// when it is not among them — which a block the proxy raised itself produces.
+/// Wider is the safe way to be wrong here: an extra code can only stop the block
+/// being offered, while a missing one would ask a person about less than the
+/// statement actually did.
+pub fn broken_rules(
+    rule_code: &str,
+    violations: &[vericto_engine::ReportedViolation],
+) -> Vec<String> {
+    let mut codes: Vec<String> = violations.iter().map(|v| v.rule_code.clone()).collect();
+    if !codes.iter().any(|c| c == rule_code) {
+        codes.insert(0, rule_code.to_string());
+    }
+    codes
+}
+
+/// Whether this block is worth a round trip, by the bundle's coverage alone.
+///
+/// Separated from [`Runtime::ask`] so the filter is tested without a server.
+/// Wider than the control plane's own match on purpose — see [`Covered`].
+pub fn askable(covered: &Covered, block: &Blocked<'_>) -> bool {
+    if block.db_user.is_none() {
+        return false;
+    }
+    if covered.require_literal() && !block.parameters_visible {
+        return false;
+    }
+    covered.covers(block.rule_codes.iter().map(String::as_str))
+}
+
+/// What the client is told, appended to the block it was already going to get.
+///
+/// `None` is the plain block: nobody was asked, and the agent learns nothing it
+/// could act on. Every other answer names the approval, because an agent told
+/// only "blocked" rephrases the statement — and a rephrased statement is a
+/// different statement, which no approval covers.
+///
+/// Separated from the round trip so each wording is tested without a server.
+pub fn note_for(outcome: &Outcome) -> Option<String> {
+    const DO_NOT_REPHRASE: &str = "Do not rephrase it: a rephrased statement is a different \
+         statement and no approval covers it.";
+    match outcome {
+        Outcome::Pending { approval_id, .. } => Some(format!(
+            "A person has been asked to approve this exact statement (approval {approval_id}). \
+             It stays blocked until somebody decides. {DO_NOT_REPHRASE}"
+        )),
+        Outcome::Denied {
+            approval_id,
+            reason,
+        } => Some(match reason {
+            Some(why) => format!(
+                "A person refused this exact statement (approval {approval_id}): {why}. \
+                 Stop and report it; do not retry it. {DO_NOT_REPHRASE}"
+            ),
+            None => format!(
+                "A person refused this exact statement (approval {approval_id}). \
+                 Stop and report it; do not retry it. {DO_NOT_REPHRASE}"
+            ),
+        }),
+        Outcome::Expired { approval_id } => Some(match approval_id {
+            Some(id) => format!(
+                "Nobody decided on this statement before the request expired (approval {id}). \
+                 It stays blocked; ask a person directly."
+            ),
+            None => "The approval request for this statement expired before anybody decided. \
+                 It stays blocked; ask a person directly."
+                .to_string(),
+        }),
+        Outcome::Stale {
+            approval_id,
+            changed,
+        } => Some(format!(
+            "This statement was approved (approval {approval_id}), but {} changed since, so the \
+             approval no longer covers what would run.",
+            if changed.is_empty() {
+                "something a person saw".to_string()
+            } else {
+                changed.join(", ")
+            }
+        )),
+        Outcome::Spent { approval_id } => Some(format!(
+            "The approval for this statement has already been used (approval {approval_id}). \
+             Running it again needs a new one."
+        )),
+        // Approved, and this release cannot act on that. Reachable only against a
+        // control plane that set `policy_mode = enforce`, which `setPolicyMode`
+        // refuses until the surfaces that spend a grant ship. Said plainly rather
+        // than hidden, because the alternative is an agent that was told "blocked"
+        // about a statement a person approved.
+        Outcome::Consumed { approval_id, .. } => {
+            tracing::error!(
+                %approval_id,
+                "The control plane released a grant this release cannot spend on the TCP path; \
+                 the statement stays blocked and the grant is gone"
+            );
+            Some(format!(
+                "A person approved this statement (approval {approval_id}), but this proxy cannot \
+                 run an approved statement yet; it stays blocked."
+            ))
+        }
+        // Not "nothing is pending": "I could not ask". Saying so is what keeps the
+        // agent from reading the plain block as a verdict on the statement.
+        Outcome::Unavailable { reason } => {
+            tracing::warn!(%reason, "Could not ask anybody about a blocked statement");
+            Some(
+                "A person could not be asked about this statement right now; it stays blocked."
+                    .to_string(),
+            )
+        }
+        // The control plane said nobody may be asked. The agent is told nothing
+        // extra: there is no approval to wait for, and naming the absence of one
+        // only invites a retry.
+        Outcome::None => None,
+    }
+}
+
+/// What the block path needs to ask a person: the coverage the sync publishes,
+/// the client that asks, and the database the request belongs to.
+///
+/// Built only when the control-plane link is on and `VERICTO_DATABASE_ID` is
+/// set. Without either there is nowhere to ask and no row to ask against, so
+/// `None` here is the proxy that blocks exactly as it always did.
+pub struct Runtime {
+    watch: Arc<BundleWatch>,
+    client: crate::mcp::approvals::Client,
+    database_id: String,
+}
+
+impl Runtime {
+    pub fn new(
+        watch: Arc<BundleWatch>,
+        endpoint: crate::mcp::approvals::Endpoint,
+        database_id: String,
+    ) -> Self {
+        Self {
+            watch,
+            client: crate::mcp::approvals::Client::new(endpoint),
+            database_id,
+        }
+    }
+
+    /// Asks about a block, and answers with the sentence to append to it.
+    ///
+    /// Two calls on the first block of a statement, one on every retry: consume
+    /// answers what a person decided, and only its [`Outcome::None`] — nobody has
+    /// ever been asked about these bytes — opens the request. Consume first
+    /// because it is the only answer that carries a *decision*: opening alone
+    /// would re-ask after a refusal and tell the agent to keep waiting for a
+    /// person who already said no.
+    ///
+    /// Both calls are bounded at one second by the client. A control plane that
+    /// does not answer makes the block slower, never different.
+    pub async fn ask(&self, block: &Blocked<'_>) -> Option<String> {
+        let covered = self.watch.approvals()?;
+        if !askable(&covered, block) {
+            return None;
+        }
+        let user = block.db_user?;
+        let identity = Identity {
+            kind: "db_user",
+            value: user.to_string(),
+        };
+        let outcome = self
+            .client
+            .consume(&ConsumeRequest {
+                database_id: self.database_id.clone(),
+                identity: identity.clone(),
+                statement_sha256: statement_hash(block.statement.as_bytes()),
+                // Nothing is presented: the trigger-B open binds none of the §9.6
+                // fields, so a value sent here would be compared against a NULL
+                // and could only ever be ignored. Presenting it anyway would read
+                // as a binding that exists.
+                presented: Presented::default(),
+                event_id: None,
+            })
+            .await;
+        let outcome = match outcome {
+            Outcome::None => {
+                self.client
+                    .open_policy(&OpenPolicyRequest {
+                        database_id: self.database_id.clone(),
+                        identity,
+                        statement: block.statement.to_string(),
+                        dialect: block.dialect.to_string(),
+                        rule_codes: block.rule_codes.clone(),
+                        parameters_visible: block.parameters_visible,
+                        source: "tcp",
+                    })
+                    .await
+            }
+            decided => decided,
+        };
+        note_for(&outcome)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,6 +541,227 @@ mod tests {
                 .require_literal(),
             "a non-boolean is not a way to turn it off"
         );
+    }
+
+    fn blocked(codes: &[&str]) -> Blocked<'static> {
+        Blocked {
+            statement: "DELETE FROM users",
+            dialect: "postgres",
+            db_user: Some("app"),
+            rule_codes: codes.iter().map(|c| c.to_string()).collect(),
+            parameters_visible: true,
+        }
+    }
+
+    #[test]
+    fn a_block_is_only_asked_about_when_every_rule_it_broke_is_waivable() {
+        let c = covered(json!({ "rule_codes": ["VERICTO-021", "VERICTO-034"] })).unwrap();
+        assert!(askable(&c, &blocked(&["VERICTO-021"])));
+        assert!(askable(&c, &blocked(&["VERICTO-021", "VERICTO-034"])));
+        assert!(
+            !askable(&c, &blocked(&["VERICTO-021", "VERICTO-050"])),
+            "it also broke a rule nobody may waive on this policy"
+        );
+        assert!(
+            !askable(&c, &blocked(&[])),
+            "a block with no rule code is never offered"
+        );
+    }
+
+    fn violation(code: &str) -> vericto_engine::ReportedViolation {
+        vericto_engine::ReportedViolation {
+            rule_id: format!("id-{code}"),
+            rule_code: code.to_string(),
+            severity: vericto_engine::Severity::High,
+            action: vericto_engine::EnforcementAction::Block,
+            ast_node_path: "DeleteStmt".into(),
+            estimated_rows_affected: None,
+            suggested_safe_query: None,
+        }
+    }
+
+    #[test]
+    fn the_rule_set_is_every_rule_broken_and_never_only_the_winner() {
+        // Approving the winner alone would release a statement that also broke
+        // rules nobody was asked about.
+        assert_eq!(
+            broken_rules(
+                "VERICTO-021",
+                &[violation("VERICTO-021"), violation("VERICTO-034")]
+            ),
+            vec!["VERICTO-021", "VERICTO-034"]
+        );
+        // A block the proxy raised itself reports no violations; the winner is
+        // still a rule the statement broke.
+        assert_eq!(broken_rules("VERICTO-105", &[]), vec!["VERICTO-105"]);
+        // And a winner the engine did not list is added, not assumed present.
+        assert_eq!(
+            broken_rules("VERICTO-900", &[violation("VERICTO-021")]),
+            vec!["VERICTO-900", "VERICTO-021"]
+        );
+    }
+
+    #[test]
+    fn a_session_with_no_user_is_never_asked_about() {
+        // A request has to belong to somebody: the identity is what a policy
+        // covers, what the ceiling counts and what the grant is bound to.
+        let c = covered(json!({ "rule_codes": ["VERICTO-021"] })).unwrap();
+        let mut b = blocked(&["VERICTO-021"]);
+        b.db_user = None;
+        assert!(!askable(&c, &b));
+    }
+
+    #[test]
+    fn values_nobody_saw_are_not_offered_while_require_literal_is_on() {
+        let strict = covered(json!({ "rule_codes": ["VERICTO-021"] })).unwrap();
+        let mut b = blocked(&["VERICTO-021"]);
+        b.parameters_visible = false;
+        assert!(
+            !askable(&strict, &b),
+            "approving a statement whose bind values nobody read would approve every value"
+        );
+        assert!(askable(&strict, &blocked(&["VERICTO-021"])));
+
+        // Off, the round trip is worth making: the control plane decides.
+        let loose =
+            covered(json!({ "rule_codes": ["VERICTO-021"], "require_literal": false })).unwrap();
+        assert!(askable(&loose, &b));
+    }
+
+    #[test]
+    fn nobody_asked_means_the_plain_block_and_nothing_else() {
+        // The one answer that must add no sentence: there is no approval to wait
+        // for, and naming its absence would only invite a retry.
+        assert_eq!(note_for(&Outcome::None), None);
+    }
+
+    #[test]
+    fn every_other_answer_names_the_approval_and_refuses_the_statement() {
+        let cases = [
+            Outcome::Pending {
+                approval_id: "ap-1".into(),
+                expires_at: None,
+            },
+            Outcome::Denied {
+                approval_id: "ap-1".into(),
+                reason: Some("not on a Friday".into()),
+            },
+            Outcome::Denied {
+                approval_id: "ap-1".into(),
+                reason: None,
+            },
+            Outcome::Expired {
+                approval_id: Some("ap-1".into()),
+            },
+            Outcome::Stale {
+                approval_id: "ap-1".into(),
+                changed: vec!["ruleset_version".into()],
+            },
+            Outcome::Spent {
+                approval_id: "ap-1".into(),
+            },
+            Outcome::Consumed {
+                approval_id: "ap-1".into(),
+                approved_rows: Some(1),
+                approved_bound: Some("exact".into()),
+                attempts_left: 1,
+            },
+        ];
+        for outcome in &cases {
+            let note = note_for(outcome).unwrap_or_else(|| panic!("{outcome:?} said nothing"));
+            assert!(
+                note.contains("ap-1"),
+                "{outcome:?} did not name the approval: {note}"
+            );
+            assert!(
+                !note.to_lowercase().contains("you may run")
+                    && !note.to_lowercase().contains("proceed"),
+                "{outcome:?} reads as permission: {note}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wordings_say_what_the_agent_should_do() {
+        let pending = note_for(&Outcome::Pending {
+            approval_id: "ap-1".into(),
+            expires_at: None,
+        })
+        .unwrap();
+        assert!(pending.contains("has been asked"));
+        assert!(
+            pending.contains("Do not rephrase"),
+            "the one instruction that matters while a person decides: {pending}"
+        );
+
+        let denied = note_for(&Outcome::Denied {
+            approval_id: "ap-1".into(),
+            reason: Some("not on a Friday".into()),
+        })
+        .unwrap();
+        assert!(denied.contains("refused"), "{denied}");
+        assert!(denied.contains("not on a Friday"), "{denied}");
+
+        let stale = note_for(&Outcome::Stale {
+            approval_id: "ap-1".into(),
+            changed: vec!["ruleset_version".into(), "params_sha256".into()],
+        })
+        .unwrap();
+        assert!(stale.contains("ruleset_version, params_sha256"), "{stale}");
+
+        // A stale answer with nothing listed still has to read as a sentence.
+        let bare = note_for(&Outcome::Stale {
+            approval_id: "ap-1".into(),
+            changed: Vec::new(),
+        })
+        .unwrap();
+        assert!(bare.contains("something a person saw"), "{bare}");
+    }
+
+    #[test]
+    fn a_control_plane_that_could_not_be_asked_says_so() {
+        // Never "nothing is pending": the agent would read the plain block as a
+        // verdict and rephrase around it.
+        let note = note_for(&Outcome::Unavailable {
+            reason: "HTTP 503".into(),
+        })
+        .unwrap();
+        assert!(note.contains("could not be asked"), "{note}");
+        assert!(note.contains("stays blocked"), "{note}");
+        assert!(
+            !note.contains("503"),
+            "the agent is not told how the control plane failed: {note}"
+        );
+    }
+
+    #[test]
+    fn the_trigger_b_body_carries_every_rule_and_says_which_wire_it_came_in_on() {
+        let body = crate::mcp::approvals::open_policy_body(&OpenPolicyRequest {
+            database_id: "db-1".into(),
+            identity: Identity {
+                kind: "db_user",
+                value: "app".into(),
+            },
+            statement: "DELETE FROM users".into(),
+            dialect: "postgres".into(),
+            rule_codes: vec!["VERICTO-021".into(), "VERICTO-034".into()],
+            parameters_visible: false,
+            source: "tcp",
+        });
+        assert_eq!(body["database_id"], "db-1");
+        assert_eq!(body["identity"]["type"], "db_user");
+        assert_eq!(body["identity"]["value"], "app");
+        assert_eq!(body["statement"], "DELETE FROM users");
+        assert_eq!(body["dialect"], "postgres");
+        assert_eq!(body["rule_codes"][0], "VERICTO-021");
+        assert_eq!(body["rule_codes"][1], "VERICTO-034");
+        assert_eq!(body["parameters_visible"], false);
+        assert_eq!(body["source"], "tcp");
+        // No tier and no preview: this trigger has neither, and sending an empty
+        // one would record a binding the approver never saw.
+        for absent in ["tier", "preview", "verdict", "params_sha256"] {
+            assert!(body.get(absent).is_none(), "{absent} should not be sent");
+        }
     }
 
     #[test]

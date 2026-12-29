@@ -291,6 +291,80 @@ impl Client {
     }
 }
 
+/// What opens a request for a statement an approval **policy** covers (trigger
+/// B of the design: the rules it broke, not the tier it is).
+///
+/// Narrower than [`OpenRequest`] because the trigger is narrower: there is no
+/// tier, no preview and no verdict to show. What decides it is the set of rules
+/// the statement broke, which the control plane checks against the policy row —
+/// the bundle's coverage only decided that asking was worth a round trip.
+#[derive(Debug, Clone)]
+pub struct OpenPolicyRequest {
+    pub database_id: String,
+    pub identity: Identity,
+    /// The exact bytes that would have run.
+    pub statement: String,
+    pub dialect: String,
+    /// Every rule the statement broke, winner first. One of them is not enough:
+    /// approving the winner alone would release a statement that also broke
+    /// rules nobody was asked about.
+    pub rule_codes: Vec<String>,
+    /// §6.2: false when the values travelled as bind parameters and nobody saw
+    /// them. The policy's `require_literal` decides what that means.
+    pub parameters_visible: bool,
+    /// Which wire it came in on: `tcp` or `http`. `mcp` has its own endpoint.
+    pub source: &'static str,
+}
+
+impl Client {
+    /// Opens a trigger-B request, or finds the one already pending for the same
+    /// bytes. [`Outcome::None`] — the control plane's `none` — means nobody may
+    /// be asked: no policy, an identity it does not cover, a rule it did not
+    /// cover, or the pending ceiling. The statement stays blocked either way,
+    /// so the proxy does not need them apart.
+    pub async fn open_policy(&self, req: &OpenPolicyRequest) -> Outcome {
+        let url = format!("{}/api/v1/approvals/requests/policy", self.endpoint.api_url);
+        match self
+            .http
+            .post(&url)
+            .header("X-API-Key", &self.endpoint.api_key)
+            .json(&open_policy_body(req))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(v) => parse_consume(&v),
+                Err(e) => Outcome::Unavailable {
+                    reason: format!("unreadable answer: {e}"),
+                },
+            },
+            Ok(resp) => Outcome::Unavailable {
+                reason: format!("HTTP {}", resp.status().as_u16()),
+            },
+            Err(e) if e.is_timeout() => Outcome::Unavailable {
+                reason: "the control plane did not answer in 1s".into(),
+            },
+            Err(e) => Outcome::Unavailable {
+                reason: format!("could not reach the control plane: {e}"),
+            },
+        }
+    }
+}
+
+/// The body that opens a trigger-B request. Separated from the call, as
+/// [`consume_body`].
+pub fn open_policy_body(req: &OpenPolicyRequest) -> Value {
+    json!({
+        "database_id": req.database_id,
+        "identity": { "type": req.identity.kind, "value": req.identity.value },
+        "statement": req.statement,
+        "dialect": req.dialect,
+        "rule_codes": req.rule_codes,
+        "parameters_visible": req.parameters_visible,
+        "source": req.source,
+    })
+}
+
 /// The body that opens a request. Separated from the call, as [`consume_body`].
 pub fn open_body(req: &OpenRequest) -> Value {
     let mut body = json!({

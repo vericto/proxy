@@ -218,6 +218,10 @@ impl WireProtocol for MysqlProtocol {
             Some(m) => m.to_string(),
             None => block_message(ctx.rule_code, ctx.ast_node_path, ctx.suggested_safe_query),
         };
+        let message = match ctx.approval {
+            Some(note) => format!("{message}. {note}"),
+            None => message,
+        };
         // The reply to a command packet uses sequence id command_seq + 1.
         let reply_seq = ctx.client_seq.wrapping_add(1);
         BlockResponse {
@@ -370,6 +374,7 @@ mod tests {
             ast_node_path: "DeleteStmt",
             suggested_safe_query: None,
             message: None,
+            approval: None,
             kind: QueryKind::Simple,
             client_seq: 0,
             tx: None,
@@ -379,6 +384,30 @@ mod tests {
         // reply seq must be command_seq + 1 = 1
         assert_eq!(resp.bytes[3], 1);
         assert_eq!(resp.bytes[4], 0xFF); // ERR packet
+    }
+
+    #[test]
+    fn an_approval_note_is_added_to_the_block_and_never_replaces_it() {
+        let p = MysqlProtocol;
+        let resp = p.build_block_response(&BlockContext {
+            rule_code: "VERICTO-001",
+            ast_node_path: "DeleteStmt",
+            suggested_safe_query: None,
+            message: None,
+            approval: Some("A person has been asked."),
+            kind: QueryKind::Simple,
+            client_seq: 0,
+            tx: None,
+        });
+        let text = String::from_utf8_lossy(&resp.bytes).to_string();
+        assert!(
+            text.contains("VERICTO-001"),
+            "the agent still needs the rule code: {text}"
+        );
+        assert!(text.contains("A person has been asked."), "{text}");
+        // Still a refusal on the wire: the note changes the words, not the answer.
+        assert_eq!(resp.bytes[4], 0xFF);
+        assert!(!resp.skip_until_sync);
     }
 }
 

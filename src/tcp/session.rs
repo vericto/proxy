@@ -481,6 +481,7 @@ pub async fn intercept_client_to_server(
                 ast_node_path: &ast_node_path,
                 suggested_safe_query: None,
                 message: Some(&block.message),
+                approval: None,
                 kind,
                 client_seq: message_seq(&msg),
                 tx: tx_state.as_deref(),
@@ -578,6 +579,7 @@ pub async fn intercept_client_to_server(
                     ast_node_path,
                     suggested_safe_query: suggested_safe_query.as_deref(),
                     message: None,
+                    approval: None,
                     kind: QueryKind::Prepared,
                     client_seq: message_seq(&msg),
                     tx: tx_state.as_deref(),
@@ -693,6 +695,7 @@ pub async fn intercept_client_to_server(
                             ast_node_path,
                             suggested_safe_query: None,
                             message: None,
+                            approval: None,
                             kind,
                             client_seq: message_seq(&msg),
                             tx: tx_state.as_deref(),
@@ -807,6 +810,7 @@ pub async fn intercept_client_to_server(
                                 ast_node_path: &ast_node_path,
                                 suggested_safe_query: None,
                                 message: None,
+                                approval: None,
                                 kind,
                                 client_seq: message_seq(&msg),
                                 tx: tx_state.as_deref(),
@@ -886,6 +890,7 @@ pub async fn intercept_client_to_server(
                             ast_node_path,
                             suggested_safe_query: suggested_safe_query.as_deref(),
                             message: None,
+                            approval: None,
                             kind,
                             client_seq: message_seq(&msg),
                             tx: tx_state.as_deref(),
@@ -1010,6 +1015,7 @@ pub async fn intercept_client_to_server(
                     rule_code,
                     ast_node_path,
                     suggested_safe_query,
+                    violations,
                     ..
                 } = &decision
                 {
@@ -1019,11 +1025,39 @@ pub async fn intercept_client_to_server(
                         rule_code,
                         ast_node_path,
                     );
+                    // Statement approvals (phase 2): the only block path that can
+                    // become a request. The other six answer a kill switch, an
+                    // allowlist, a `SET vericto.*`, an oversized statement or a
+                    // rewrite this protocol cannot carry — none of which a person
+                    // can waive, and the first two never (`NEVER_APPROVABLE`).
+                    //
+                    // The round trip is paid only on a block whose rules the
+                    // bundle says are waivable, and it only ever adds a sentence:
+                    // the statement is refused here whatever the answer.
+                    let asked = match &config.approvals {
+                        Some(approvals) => {
+                            approvals
+                                .ask(&crate::tcp::approvals::Blocked {
+                                    statement: &sql,
+                                    dialect: proto.name(),
+                                    db_user: access.user.as_deref(),
+                                    rule_codes: crate::tcp::approvals::broken_rules(
+                                        rule_code, violations,
+                                    ),
+                                    // A Parse carries placeholders, not values:
+                                    // nobody saw what would run (§6.2).
+                                    parameters_visible: kind == QueryKind::Simple,
+                                })
+                                .await
+                        }
+                        None => None,
+                    };
                     let block = proto.build_block_response(&BlockContext {
                         rule_code,
                         ast_node_path,
                         suggested_safe_query: suggested_safe_query.as_deref(),
                         message: None,
+                        approval: asked.as_deref(),
                         kind,
                         client_seq: message_seq(&msg),
                         tx: tx_state.as_deref(),
@@ -1128,6 +1162,7 @@ pub async fn intercept_client_to_server(
                         ast_node_path: &ast_node_path,
                         suggested_safe_query: None,
                         message: None,
+                        approval: None,
                         kind,
                         client_seq: message_seq(&msg),
                         tx: tx_state.as_deref(),
