@@ -1,5 +1,5 @@
 {
-  "description": "execute_sql outcomes and what both MCP fronts answer for them (docs/design/mcp-proxy-mode.md §6.3 to §6.5, §14.2). context.linked: the proxy is linked to the control plane (show_rule and the other proxied tools exist); unlinked it has execute_sql, describe_schema, check_sql and whoami only. Lines are always [1]: execute_sql takes one statement.",
+  "description": "execute_sql outcomes and what both MCP fronts answer for them (docs/design/mcp-proxy-mode.md §6.3 to §6.5, §14.2). context.linked: the proxy is linked to the control plane (show_rule and the other proxied tools exist); unlinked it has execute_sql, describe_schema, check_sql and whoami only. Lines are always [1]: execute_sql takes one statement. The approval outcomes (pending_approval, approval_denied, approval_unusable, rolled_back) were added by vericto-proxy 5.3.0; context.approvals says whether the server lists sql_approval_status, which is the only thing that changes their wording.",
   "cases": [
     {
       "name": "executed_allowed",
@@ -1411,6 +1411,323 @@
             "rule_code": null,
             "tool": "execute_sql",
             "message": "not run: Vericto has not loaded this workspace's rules yet; retry in 2 s."
+          }
+        ]
+      }
+    },
+    {
+      "name": "pending_approval_with_status_tool",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "pending_approval",
+        "approval_id": "ap-1",
+        "command": "UPDATE",
+        "rows": 12
+      },
+      "expected": {
+        "status": "PENDING_APPROVAL",
+        "error_code": null,
+        "execution_status": "pending_approval",
+        "next_action": "await_approval",
+        "next_steps": [
+          {
+            "action": "await_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "not run: an UPDATE is waiting for a person to approve it (approval_id ap-1). It would change 12 rows. Tell the user it is waiting and stop; do not rewrite it, a different statement needs its own approval. You can call sql_approval_status with approval_id ap-1."
+          }
+        ]
+      }
+    },
+    {
+      "name": "pending_approval_without_status_tool",
+      "context": {
+        "linked": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "pending_approval",
+        "approval_id": "ap-2",
+        "command": "DELETE"
+      },
+      "expected": {
+        "status": "PENDING_APPROVAL",
+        "error_code": null,
+        "execution_status": "pending_approval",
+        "next_action": "await_approval",
+        "next_steps": [
+          {
+            "action": "await_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "not run: a DELETE is waiting for a person to approve it (approval_id ap-2). Tell the user it is waiting and stop; do not rewrite it, a different statement needs its own approval."
+          }
+        ]
+      }
+    },
+    {
+      "name": "approval_denied_with_reason",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "approval_denied",
+        "approval_id": "ap-3",
+        "reason": "not before the month-end close"
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "APPROVAL_REJECTED",
+        "execution_status": "blocked",
+        "next_action": "stop",
+        "next_steps": [
+          {
+            "action": "stop",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "not run: a person decided against this statement (approval_id ap-3). They said: not before the month-end close Tell the user and stop. Rephrasing will not help."
+          }
+        ]
+      }
+    },
+    {
+      "name": "approval_denied_without_reason",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "approval_denied",
+        "approval_id": "ap-4"
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "APPROVAL_REJECTED",
+        "execution_status": "blocked",
+        "next_action": "stop",
+        "next_steps": [
+          {
+            "action": "stop",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "not run: a person decided against this statement (approval_id ap-4). Tell the user and stop. Rephrasing will not help."
+          }
+        ]
+      }
+    },
+    {
+      "name": "approval_stale_names_what_changed",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "approval_unusable",
+        "approval_id": "ap-5",
+        "why": "stale",
+        "changed": [
+          "params",
+          "ruleset_version"
+        ]
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "APPROVAL_STALE",
+        "execution_status": "expired",
+        "next_action": "request_new_approval",
+        "next_steps": [
+          {
+            "action": "request_new_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "not run: the approval (approval_id ap-5) no longer covers this statement: params, ruleset_version changed since it was approved. Ask the user whether to request it again; do not change the statement to get around it."
+          }
+        ]
+      }
+    },
+    {
+      "name": "approval_expired_without_id",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "approval_unusable",
+        "why": "expired"
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "APPROVAL_EXPIRED",
+        "execution_status": "expired",
+        "next_action": "request_new_approval",
+        "next_steps": [
+          {
+            "action": "request_new_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "not run: the approval ran out of time. Ask the user whether to request it again; do not change the statement to get around it."
+          }
+        ]
+      }
+    },
+    {
+      "name": "approval_already_spent",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "approval_unusable",
+        "approval_id": "ap-6",
+        "why": "spent"
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "APPROVAL_EXPIRED",
+        "execution_status": "expired",
+        "next_action": "request_new_approval",
+        "next_steps": [
+          {
+            "action": "request_new_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "not run: the approval (approval_id ap-6) has already been used. Ask the user whether to request it again; do not change the statement to get around it."
+          }
+        ]
+      }
+    },
+    {
+      "name": "rolled_back_impact_mismatch",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "rolled_back",
+        "why": "impact_mismatch",
+        "approved": 10,
+        "actual": 42,
+        "bound": "exact"
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "IMPACT_MISMATCH",
+        "execution_status": "impact_mismatch",
+        "next_action": "request_new_approval",
+        "next_steps": [
+          {
+            "action": "request_new_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "undone: the approval was for 10 rows (exact) and it would have changed 42. Nothing was kept. Tell the user the data changed since they approved it; a new approval is needed."
+          }
+        ]
+      }
+    },
+    {
+      "name": "rolled_back_cap_exceeded",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "rolled_back",
+        "why": "cap_exceeded",
+        "approved": 0,
+        "actual": 5000,
+        "bound": "exact"
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "CAP_EXCEEDED",
+        "execution_status": "cap_exceeded",
+        "next_action": "request_new_approval",
+        "next_steps": [
+          {
+            "action": "request_new_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "undone: it would have changed 5000 rows, past this tier's cap. Nothing was kept. Tell the user; a bigger change needs a person to raise the cap."
+          }
+        ]
+      }
+    },
+    {
+      "name": "rolled_back_unverifiable",
+      "context": {
+        "linked": true,
+        "approvals": true,
+        "dialect": "postgres",
+        "ruleset_version": "v1.0.0-3f2a9c1b7d4e"
+      },
+      "outcome": {
+        "kind": "rolled_back",
+        "why": "unverifiable",
+        "approved": 10,
+        "bound": "exact"
+      },
+      "expected": {
+        "status": "BLOCKED",
+        "error_code": "IMPACT_MISMATCH",
+        "execution_status": "rolled_back",
+        "next_action": "request_new_approval",
+        "next_steps": [
+          {
+            "action": "request_new_approval",
+            "lines": [
+              1
+            ],
+            "rule_code": null,
+            "tool": null,
+            "message": "undone: the database did not report how many rows it changed, so it could not be checked against the approval. Nothing was kept. Tell the user."
           }
         ]
       }

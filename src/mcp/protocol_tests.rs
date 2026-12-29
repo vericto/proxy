@@ -517,6 +517,51 @@ fn outcome(o: &Value) -> Outcome {
             retry_after_s: n("retry_after_s") as u32,
         },
         "not_ready" => Outcome::NotReady(n("retry_after_s") as u32),
+        // The approval outcomes (docs/design/agent-statement-approvals.md §5,
+        // mcp-proxy-mode.md §9.6–§9.7). `rows` absent means the host ran no
+        // preview, which is not the same as a preview that measured zero.
+        "pending_approval" => Outcome::PendingApproval {
+            approval_id: s("approval_id"),
+            command: s("command"),
+            rows: o.get("rows").and_then(Value::as_u64),
+        },
+        "approval_denied" => Outcome::ApprovalDenied {
+            approval_id: s("approval_id"),
+            reason: o.get("reason").and_then(Value::as_str).map(str::to_string),
+        },
+        "approval_unusable" => Outcome::ApprovalUnusable {
+            approval_id: o
+                .get("approval_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            why: match o["why"].as_str().unwrap() {
+                "expired" => "expired",
+                "spent" => "spent",
+                _ => "stale",
+            },
+            changed: o["changed"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|c| c.as_str().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default(),
+        },
+        "rolled_back" => Outcome::RolledBack {
+            why: match o["why"].as_str().unwrap() {
+                "cap_exceeded" => "cap_exceeded",
+                "unverifiable" => "unverifiable",
+                _ => "impact_mismatch",
+            },
+            approved: n("approved"),
+            actual: o.get("actual").and_then(Value::as_u64),
+            bound: match o["bound"].as_str().unwrap_or("exact") {
+                "at_most" => "at_most",
+                "estimate" => "estimate",
+                _ => "exact",
+            },
+        },
         k => panic!("unknown outcome kind {k}"),
     }
 }
@@ -534,6 +579,9 @@ fn every_outcome_of_the_contract_gets_its_status_code_and_next_steps() {
         let c = &case["context"];
         let access = ProxyAccess {
             linked: c["linked"].as_bool().unwrap(),
+            // Absent in every case written before approvals existed, and false
+            // there: those expectations were recorded without the hint.
+            approvals: c["approvals"].as_bool().unwrap_or(false),
         };
         let ctx = ExecuteContext {
             access: &access,
@@ -780,7 +828,136 @@ fn the_tools_fixture_is_what_tools_list_returns() {
     );
     let list = crate::mcp::tools::list(&rt);
     let doc = fixture("tools.json");
-    for t in doc["tools"].as_array().unwrap() {
+    check_tools(&list, doc["tools"].as_array().unwrap());
+
+    // The conditional sections, each against a runtime that has what gates it.
+    // Without this the fixture could name a tool the server never lists.
+    let (linked, _) = fake_pg::runtime(
+        "postgres://u:p@127.0.0.1:1/db",
+        Shared::built_in(),
+        Opts {
+            linked: true,
+            ..Default::default()
+        },
+    );
+    check_tools(
+        &crate::mcp::tools::list(&linked),
+        doc["linked_only"].as_array().unwrap(),
+    );
+
+    let (with_approvals, _) = fake_pg::runtime(
+        "postgres://u:p@127.0.0.1:1/db",
+        Shared::built_in(),
+        Opts {
+            linked: true,
+            approvals: true,
+            ..Default::default()
+        },
+    );
+    let approving = crate::mcp::tools::list(&with_approvals);
+    check_tools(&approving, doc["approvals_only"].as_array().unwrap());
+    for t in doc["approvals_only"].as_array().unwrap() {
+        let name = t["name"].as_str().unwrap();
+        let mine = approving
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == name)
+            .unwrap();
+        assert_eq!(
+            mine["annotations"]["openWorldHint"], t["open_world"],
+            "{name}"
+        );
+        // The statuses the fixture names are the ones the schema admits: a
+        // status the proxy could answer and the contract does not list would
+        // be a wire change nobody agreed to.
+        assert_eq!(
+            mine["outputSchema"]["properties"]["status"]["enum"], t["statuses"],
+            "{name}"
+        );
+    }
+
+    // And the gates themselves: no approvals client, no tool.
+    assert!(
+        !list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "sql_approval_status"),
+        "sql_approval_status is listed without an approvals client"
+    );
+}
+
+/// A control plane that cannot be reached is not a decision. The fake client
+/// points at a port nothing listens on, so this is the real failure path.
+#[tokio::test]
+async fn an_unreachable_control_plane_leaves_the_approval_unknown_and_retryable() {
+    let (rt, _) = fake_pg::runtime(
+        "postgres://u:p@127.0.0.1:1/db",
+        Shared::built_in(),
+        Opts {
+            linked: true,
+            approvals: true,
+            ..Default::default()
+        },
+    );
+    let out = crate::mcp::tools::sql_approval_status(&rt, &json!({ "approval_id": "ap-1" })).await;
+    let s = &out.structured;
+    assert_eq!(s["status"], "unknown");
+    assert_eq!(s["runnable"], false);
+    assert_eq!(s["next_action"], "retry_later");
+    // Never "no approval exists": an agent must not read a network failure as
+    // a decision, and must not open a second request because of one.
+    assert_ne!(s["next_action"], "request_new_approval");
+    // Pending and denied are answers, not transport errors.
+    assert!(!out.is_error);
+}
+
+#[tokio::test]
+async fn the_approval_status_tool_needs_an_approval_id() {
+    let (rt, _) = fake_pg::runtime(
+        "postgres://u:p@127.0.0.1:1/db",
+        Shared::built_in(),
+        Opts {
+            linked: true,
+            approvals: true,
+            ..Default::default()
+        },
+    );
+    for args in [json!({}), json!({ "approval_id": "   " })] {
+        let out = crate::mcp::tools::sql_approval_status(&rt, &args).await;
+        assert!(out.is_error, "{args}");
+        assert_eq!(out.structured["error"]["code"], "INVALID_INPUT", "{args}");
+    }
+}
+
+/// Without an approvals client the tool is not listed, and `call` must not run
+/// it either: a client that asked for it by name would otherwise get an answer
+/// `tools/list` says does not exist.
+#[tokio::test]
+async fn calling_the_approval_status_tool_without_a_client_is_no_tool_at_all() {
+    let (rt, _) = fake_pg::runtime(
+        "postgres://u:p@127.0.0.1:1/db",
+        Shared::built_in(),
+        Opts {
+            linked: true,
+            ..Default::default()
+        },
+    );
+    let caller = fake_pg::caller(&rt);
+    let got = crate::mcp::tools::call(
+        &rt,
+        &caller,
+        "sql_approval_status",
+        &json!({ "approval_id": "ap-1" }),
+    )
+    .await;
+    assert!(got.is_none());
+}
+
+/// Each fixture entry against the tool of that name in `tools/list`.
+fn check_tools(list: &Value, want: &[Value]) {
+    for t in want {
         let name = t["name"].as_str().unwrap();
         let mine = list
             .as_array()

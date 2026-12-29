@@ -1,5 +1,5 @@
 {
-  "description": "execute_sql error codes (docs/design/mcp-proxy-mode.md \u00a76.5). Every error is a tool result with isError true and an `error` object in structuredContent; protocol problems stay JSON-RPC or HTTP errors. `m1` lists what a read-tier Proxy mode answers; the others are reserved for later milestones and must not be renamed. `status` is the answer's status for the M1 codes; null for a reserved code (its milestone decides it).",
+  "description": "execute_sql error codes (docs/design/mcp-proxy-mode.md §6.5). Every error is a tool result with isError true and an `error` object in structuredContent; protocol problems stay JSON-RPC or HTTP errors. `m1` lists what a read-tier Proxy mode answers; the others are reserved for later milestones and must not be renamed. `status` is the answer's status for the M1 codes; null for a reserved code (its milestone decides it).",
   "codes": {
     "INVALID_INPUT": {
       "status": "ERROR",
@@ -18,23 +18,23 @@
       "m1": true
     },
     "APPROVAL_REJECTED": {
-      "status": null,
+      "status": "BLOCKED",
       "m1": false
     },
     "APPROVAL_EXPIRED": {
-      "status": null,
+      "status": "BLOCKED",
       "m1": false
     },
     "APPROVAL_STALE": {
-      "status": null,
+      "status": "BLOCKED",
       "m1": false
     },
     "IMPACT_MISMATCH": {
-      "status": null,
+      "status": "BLOCKED",
       "m1": false
     },
     "CAP_EXCEEDED": {
-      "status": null,
+      "status": "BLOCKED",
       "m1": false
     },
     "SECRET_DENIED_TAINTED": {

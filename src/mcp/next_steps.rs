@@ -25,6 +25,7 @@ pub const HINT_TOOLS: &[&str] = &[
     "explain_block",
     "execute_sql",
     "describe_schema",
+    "sql_approval_status",
 ];
 
 /// Ordered by precedence: the first one present is a check's `next_action`.
@@ -73,6 +74,11 @@ impl ToolAccess for RuntimeAccess {
 /// (list_rules, show_rule) the shared fixtures are worded for.
 pub struct ProxyAccess {
     pub linked: bool,
+    /// Whether this server can ask the control plane about an approval. False
+    /// without an approvals client, and then the `PENDING_APPROVAL` hint omits
+    /// the "check whether anyone decided" line rather than naming a tool that
+    /// `tools/list` does not advertise.
+    pub approvals: bool,
 }
 impl ToolAccess for ProxyAccess {
     fn has(&self, tool: &str) -> bool {
@@ -80,6 +86,7 @@ impl ToolAccess for ProxyAccess {
             tool,
             "execute_sql" | "describe_schema" | "check_sql" | "whoami"
         ) || (self.linked && matches!(tool, "list_rules" | "show_rule"))
+            || (self.approvals && tool == "sql_approval_status")
     }
 }
 
@@ -574,7 +581,7 @@ pub struct ExecuteContext<'a> {
     pub ruleset_version: Option<&'a str>,
 }
 
-fn one(
+pub(crate) fn one(
     action: &'static str,
     message: String,
     tool: Option<&'static str>,
@@ -973,9 +980,9 @@ pub fn execute_verdict(o: &Outcome, ctx: &ExecuteContext<'_>) -> ExecuteVerdict 
                 Some(n) => format!(" It would change {}.", plural(*n as usize, "row", "rows")),
                 None => String::new(),
             };
-            // The tool that answers "has anyone decided yet" is registered
-            // with the rest of phase 1; until it is, `has` is false and the
-            // hint is simply absent.
+            // Named only when this server actually lists the tool that answers
+            // "has anyone decided yet" (an approvals client): pointing an agent
+            // at a tool `tools/list` does not advertise is worse than silence.
             let watch = call_hint(ctx.access, "sql_approval_status", None)
                 .map(|h| format!(" You can {h} with approval_id {approval_id}."))
                 .unwrap_or_default();

@@ -469,6 +469,11 @@ pub struct Opts {
     pub telemetry: bool,
     /// The control-plane link is configured (the rule tools exist).
     pub linked: bool,
+    /// An approvals client is configured (`sql_approval_status` exists). It
+    /// points at an address nothing listens on: a test that only reads
+    /// `tools/list` never calls it, and one that did would get `Unavailable`,
+    /// which is the honest answer for a control plane that cannot be reached.
+    pub approvals: bool,
 }
 
 /// A runtime for `url` with `shared`, its telemetry captured.
@@ -511,8 +516,14 @@ pub fn runtime(
         local_tokens: Vec::new(),
         session_id: "test-session".to_string(),
         role_check: Default::default(),
-        // No approval client: these tests never reach a tier above `read`.
-        approvals: None,
+        // No approval client unless a test asks for one: these tests never
+        // reach a tier above `read`.
+        approvals: opts.approvals.then(|| {
+            crate::mcp::approvals::Client::new(crate::mcp::approvals::Endpoint {
+                api_url: "http://127.0.0.1:1".into(),
+                api_key: "vtro_test_key".into(),
+            })
+        }),
     };
     (Arc::new(rt), queue)
 }
