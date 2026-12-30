@@ -690,6 +690,32 @@ redacted for data, constraint and raise errors (SQLSTATE classes 21, 22, 23, P0)
 `SELECT 1 WHERE CAST(ssn AS int) = 0` cannot print an SSN in
 `invalid input syntax for type integer`. `full` keeps the server's fields.
 
+## When a person has to decide
+
+A statement waiting for an approval answers `PENDING_APPROVAL` with the `approval_id`,
+and the agent is told to wait rather than to rephrase it. But the agent is not the
+person, so the server also tries to put the approval page in front of a human:
+
+- **A host that declared `elicitation` with `url` mode** (MCP 2025-11-25) is sent the
+  page as an `elicitation/create` request — `mode: "url"`, the approval id as
+  `elicitationId`, and the dashboard link — so it can show the link itself, with its own
+  consent prompt. Nothing waits on the answer: `accept` is consent to open a link, not a
+  decision on the statement, and the statement stays blocked either way. **stdio only**:
+  the Streamable HTTP transport answers GET with 405, so there is no stream to send a
+  server-initiated request on.
+- **Any other host** gets the link in the `execute_sql` text instead, to show to a
+  person. On both paths the agent is told not to open it: an agent that opens an
+  approval page is the agent approving itself.
+
+**Form mode is never used**, in either direction. A form is data a host fills in, and an
+autonomous host can fill in its own — so a decision collected that way would be the agent
+approving itself, which is the one thing approvals exist to prevent. The decision is made
+on Vericto's page, which asks who is signing in and checks the role the policy names.
+
+The link is the control plane's, not this server's: the server does not know the
+dashboard's hostname and never builds the URL, so a control plane that sends none shows
+none. It carries no credential and is not pre-authenticated.
+
 ## The control plane
 
 With `VERICTO_API_KEY` and `VERICTO_DATABASE_ID` the server syncs the workspace's rules

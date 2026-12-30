@@ -160,6 +160,47 @@ async fn stdio_speaks_mcp_and_nothing_else_on_stdout() {
         .unwrap();
 }
 
+/// An answer to a request *this server* sent is not a request: it goes to
+/// whoever asked, and nothing is written back for it. Before URL-mode
+/// elicitation nothing was ever sent, so every line on stdin was a request;
+/// answering one of these as malformed would put a reply on the wire that the
+/// client never asked for.
+#[tokio::test]
+async fn an_answer_to_a_server_request_is_not_answered_again() {
+    let fake = FakePg::start(Auth::Trust).await;
+    let (rt, _) = fake_pg::runtime(&fake_pg::url(&fake), Shared::built_in(), Opts::default());
+    let mut c = StdioClient::start(rt);
+    c.send(
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "elicitation": { "url": {} } },
+            "clientInfo": {"name": "claude-code", "version": "2.1.4"}
+        }}),
+    )
+    .await;
+    assert_eq!(c.recv().await["id"], 1);
+
+    // The shape a client sends back for an `elicitation/create`, and a response
+    // to something never sent at all. Neither gets a line in return.
+    c.send(&json!({"jsonrpc": "2.0", "id": "vericto-elicit-1", "result": {"action": "accept"}}))
+        .await;
+    c.send(&json!({"jsonrpc": "2.0", "id": 99, "result": {}}))
+        .await;
+    c.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}))
+        .await;
+    // The next thing on stdout is the ping's answer: nothing was written for
+    // the two before it.
+    let r = c.recv().await;
+    assert_eq!(r["id"], 2, "something was answered that nobody asked: {r}");
+    assert_eq!(r["result"], json!({}));
+
+    drop(c.tx);
+    tokio::time::timeout(std::time::Duration::from_secs(10), c.task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn concurrent_stdio_calls_each_get_their_answer() {
     let fake = FakePg::start(Auth::Trust).await;

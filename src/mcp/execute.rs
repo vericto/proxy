@@ -1280,6 +1280,36 @@ fn approval_path(rt: &Arc<Runtime>, caller: &Caller) -> Option<ApprovalPath> {
     })
 }
 
+/// What a pending answer adds about the page a person decides on.
+///
+/// Three outcomes, and the statement is refused in all three — none of this is
+/// a decision, only how the human hears about it:
+///
+///   - a host that declared URL-mode elicitation is sent the link and shows it
+///     itself, so the person sees it without the agent relaying anything;
+///   - any other host gets the URL in the text, which is the only way it can
+///     reach a person there;
+///   - a control plane that sent no URL adds nothing. The link is never built
+///     here (see [`approvals::Outcome::Pending`]).
+fn show_approval_page(caller: &Caller, approval_id: &str, url: Option<&str>) -> String {
+    let Some(url) = url else {
+        return String::new();
+    };
+    let shown = caller.show_approval_url(
+        approval_id,
+        url,
+        "A SQL statement is waiting for your approval. Open Vericto's approval page to \
+         review what it would do and decide.",
+    );
+    if shown {
+        // The agent is told a person has the link, not to open it: an agent
+        // that opens an approval page is the agent approving itself.
+        " The approval page was shown to the person using this client.".to_string()
+    } else {
+        format!(" A person can approve it at {url} — show them the link; do not open it yourself.")
+    }
+}
+
 /// §9.6 and §9.7 for one statement above `read`.
 ///
 /// The grant is spent before anything runs, and the control plane — not this
@@ -1384,11 +1414,13 @@ async fn through_approval(
         approvals::Outcome::Pending {
             approval_id,
             expires_at,
+            approval_url,
         } => {
             let until = expires_at
                 .as_deref()
                 .map(|t| format!(" It expires at {t}."))
                 .unwrap_or_default();
+            let page = show_approval_page(caller, &approval_id, approval_url.as_deref());
             answer(
                 Outcome::PendingApproval {
                     approval_id: approval_id.clone(),
@@ -1397,7 +1429,7 @@ async fn through_approval(
                 },
                 "PENDING_APPROVAL",
                 format!(
-                    "Waiting for a person to approve this statement (approval_id {approval_id}).{until}"
+                    "Waiting for a person to approve this statement (approval_id {approval_id}).{until}{page}"
                 ),
             )
         }
@@ -1556,11 +1588,16 @@ async fn open_request(
         }
     };
     match outcome {
-        approvals::Outcome::Pending { approval_id, .. } => {
+        approvals::Outcome::Pending {
+            approval_id,
+            approval_url,
+            ..
+        } => {
             let impact = match rows {
                 Some(n) => format!(" It would change {n} row(s)."),
                 None => String::new(),
             };
+            let page = show_approval_page(caller, &approval_id, approval_url.as_deref());
             finish(
                 Outcome::PendingApproval {
                     approval_id: approval_id.clone(),
@@ -1569,7 +1606,7 @@ async fn open_request(
                 },
                 None,
                 format!(
-                    "Asked a person to approve this statement (approval_id {approval_id}).{impact}"
+                    "Asked a person to approve this statement (approval_id {approval_id}).{impact}{page}"
                 ),
             )
         }
@@ -2290,6 +2327,62 @@ mod tests {
 
     fn err(placeholders: &[i32], params: usize) -> InputError {
         placeholder_error(placeholders, params).expect("an error")
+    }
+
+    /// A stdio caller with, or without, a client that can show a URL.
+    fn elicitable(
+        url_mode: bool,
+    ) -> (
+        Caller,
+        tokio::sync::mpsc::UnboundedSender<String>,
+        tokio::sync::mpsc::UnboundedReceiver<String>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let caller = Caller {
+            transport: crate::mcp::config::Transport::Stdio,
+            identity: None,
+            client: crate::mcp::runtime::ClientInfo {
+                name: Some("test-client".into()),
+                version: Some("1.0".into()),
+                elicitation_url: url_mode,
+            },
+            elicit: Some(Arc::new(crate::mcp::elicit::Channel::new(&tx))),
+        };
+        (caller, tx, rx)
+    }
+
+    #[tokio::test]
+    async fn a_client_that_can_show_the_page_is_sent_it_instead_of_the_agent() {
+        let (caller, _tx, mut rx) = elicitable(true);
+        let url = "https://console.vericto.test/dashboard/approvals/a-1";
+        let text = show_approval_page(&caller, "a-1", Some(url));
+
+        let sent: Value = serde_json::from_str(&rx.recv().await.expect("an elicitation")).unwrap();
+        assert_eq!(sent["method"], "elicitation/create");
+        assert_eq!(sent["params"]["mode"], "url");
+        assert_eq!(sent["params"]["url"], url);
+        // The agent is told a person has it, and is not handed the link to
+        // follow: an agent that opens an approval page approves itself.
+        assert!(text.contains("shown to the person"), "{text}");
+        assert!(!text.contains("http"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_client_that_cannot_gets_the_link_in_the_text_to_pass_on() {
+        let (caller, _tx, mut rx) = elicitable(false);
+        let url = "https://console.vericto.test/dashboard/approvals/a-1";
+        let text = show_approval_page(&caller, "a-1", Some(url));
+
+        assert!(rx.try_recv().is_err(), "a mode it never declared was sent");
+        assert!(text.contains(url), "{text}");
+        assert!(text.contains("do not open it yourself"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn no_url_from_the_control_plane_means_no_url_anywhere() {
+        let (caller, _tx, mut rx) = elicitable(true);
+        assert_eq!(show_approval_page(&caller, "a-1", None), "");
+        assert!(rx.try_recv().is_err(), "nothing was invented to send");
     }
 
     #[test]

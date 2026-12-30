@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::mcp::config::Transport;
+use crate::mcp::elicit;
 use crate::mcp::identity::Identity;
 use crate::mcp::runtime::{Caller, ClientInfo, Runtime};
 use crate::mcp::tools;
@@ -55,6 +56,9 @@ pub struct Peer {
     pub identity: Option<Identity>,
     /// stdio: the `clientInfo` of `initialize`, kept for the process.
     pub client: Mutex<ClientInfo>,
+    /// stdio: the way back to this client for a server-initiated request
+    /// ([`crate::mcp::elicit`]). `None` on HTTP, which has no such stream.
+    pub elicit: Option<Arc<elicit::Channel>>,
 }
 
 impl Peer {
@@ -63,6 +67,15 @@ impl Peer {
             transport: Transport::Stdio,
             identity: None,
             client: Mutex::new(ClientInfo::default()),
+            elicit: None,
+        }
+    }
+
+    /// The stdio peer of a session that can be sent an elicitation.
+    pub fn stdio_with(elicit: Arc<elicit::Channel>) -> Self {
+        Self {
+            elicit: Some(elicit),
+            ..Self::stdio()
         }
     }
 
@@ -71,17 +84,22 @@ impl Peer {
             transport: Transport::Http,
             identity: Some(identity),
             client: Mutex::new(ClientInfo::default()),
+            elicit: None,
         }
     }
 
     fn caller(&self, rt: &Runtime) -> Caller {
         let client = self.client.lock().map(|c| c.clone()).unwrap_or_default();
         match self.transport {
-            Transport::Stdio => rt.stdio_caller(client),
+            Transport::Stdio => Caller {
+                elicit: self.elicit.clone(),
+                ..rt.stdio_caller(client)
+            },
             Transport::Http => Caller {
                 transport: Transport::Http,
                 identity: self.identity.clone(),
                 client,
+                elicit: None,
             },
         }
     }
@@ -163,6 +181,10 @@ async fn handle_one(rt: &Arc<Runtime>, peer: &Peer, msg: Value) -> Option<Value>
                 *c = ClientInfo {
                     name: bounded(info.and_then(|i| i.get("name")), 64),
                     version: bounded(info.and_then(|i| i.get("version")), 32),
+                    // Read once, here: a server must not send a mode the client
+                    // did not declare, and `initialize` is the only place it
+                    // says so.
+                    elicitation_url: elicit::declares_url_mode(params.get("capabilities")),
                 };
             }
             let version = negotiate(params.get("protocolVersion").and_then(Value::as_str));
