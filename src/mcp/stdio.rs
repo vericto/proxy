@@ -44,7 +44,10 @@ where
             }
         }
     });
-    let peer = Arc::new(Peer::stdio());
+    // The same writer channel the answers go out on: a server-initiated
+    // request is one more line on stdout, written by the one task that owns it.
+    let elicit = Arc::new(crate::mcp::elicit::Channel::new(&tx));
+    let peer = Arc::new(Peer::stdio_with(Arc::clone(&elicit)));
     let mut reader = BufReader::with_capacity(64 * 1024, input);
     let mut tasks = tokio::task::JoinSet::new();
     let mut line = Vec::new();
@@ -88,6 +91,12 @@ where
                 continue;
             }
         };
+        // An answer to something this server asked (an elicitation) is not a
+        // request: it goes to whoever is waiting for it, and never to `handle`,
+        // which would reply to it as malformed.
+        if elicit.deliver(&msg) {
+            continue;
+        }
         let (rt, peer, tx) = (Arc::clone(&rt), Arc::clone(&peer), tx.clone());
         // `initialize` is handled in line, so the clientInfo it declares is
         // known to every call after it.

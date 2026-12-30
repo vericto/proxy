@@ -537,6 +537,7 @@ pub fn caller(rt: &Runtime) -> Caller {
     rt.stdio_caller(ClientInfo {
         name: Some("test-client".into()),
         version: Some("1.0".into()),
+        elicitation_url: false,
     })
 }
 

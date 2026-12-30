@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The person sees the approval page in their own client (URL-mode
+  elicitation).** When a statement is waiting for a decision and the host declared
+  the `elicitation` capability with `url` mode (MCP 2025-11-25), the server sends
+  the approval page as an `elicitation/create` request, so the human reads the link
+  in the client instead of having the agent relay it. The approval itself still
+  happens on Vericto's page, which asks who is signing in: nothing about a decision
+  travels over MCP. Form mode is never used, in either direction — a form is data a
+  host can fill in on its own, and a "yes" collected that way is the agent
+  approving itself. stdio only: the Streamable HTTP transport answers GET with 405,
+  so it has no stream to send a server-initiated request on, and there the link
+  stays in the tool result where the host can render it.
+- **The approval page is carried, never built.** The pending answer now reads
+  `approval_url` from the control plane and passes it on — in the elicitation, in
+  the `execute_sql` text for a host that cannot show one, and in the TCP block
+  note. This process does not know the dashboard's hostname, and a second copy of
+  the path is how it drifts from the link the notifications send; a control plane
+  that sends no URL shows none, rather than a guess. An agent is never told to
+  open it, on any path: an agent that opens an approval page is the agent
+  approving itself.
+
 ## [5.3.0] - 2026-12-28
 
 **Statement approvals.** A statement a rule refuses can now become a request a

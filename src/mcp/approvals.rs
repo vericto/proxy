@@ -96,6 +96,12 @@ pub enum Outcome {
     Pending {
         approval_id: String,
         expires_at: Option<String>,
+        /// The page the approver decides on, as the control plane renders it.
+        /// Never built here: this process does not know the dashboard's host,
+        /// and a second copy of the path is how it drifts from the link the
+        /// notifications send. `None` when the control plane did not send one,
+        /// and then nothing is shown rather than a guess.
+        approval_url: Option<String>,
     },
     /// Decided against. The reason is shown to the agent so it stops.
     Denied {
@@ -477,6 +483,7 @@ pub fn parse_consume(v: &Value) -> Outcome {
             Some(approval_id) => Outcome::Pending {
                 approval_id,
                 expires_at: id("expires_at"),
+                approval_url: id("approval_url"),
             },
             None => Outcome::Unavailable {
                 reason: "pending without an approval_id".into(),
@@ -548,6 +555,10 @@ pub fn parse_status(v: &Value) -> Outcome {
             approval_id,
             expires_at: v
                 .get("expires_at")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            approval_url: v
+                .get("approval_url")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
         },
@@ -653,7 +664,8 @@ mod tests {
             parse_consume(&v),
             Outcome::Pending {
                 approval_id: "a-1".into(),
-                expires_at: None
+                expires_at: None,
+                approval_url: None
             }
         );
     }
@@ -744,9 +756,44 @@ mod tests {
             ),
             Outcome::Pending {
                 approval_id: "a-1".into(),
-                expires_at: Some("T".into())
+                expires_at: Some("T".into()),
+                approval_url: None
             }
         );
+    }
+
+    #[test]
+    fn the_page_a_person_decides_on_is_carried_from_both_routes_and_never_invented() {
+        // The host shows this link; it is not built here, so a control plane
+        // that sends none leaves `None` and the agent is shown no URL at all.
+        let url = "https://console.vericto.com/dashboard/approvals/a-1";
+        assert_eq!(
+            parse_consume(
+                &json!({ "outcome": "pending", "approval_id": "a-1", "approval_url": url })
+            ),
+            Outcome::Pending {
+                approval_id: "a-1".into(),
+                expires_at: None,
+                approval_url: Some(url.into())
+            }
+        );
+        assert_eq!(
+            parse_status(
+                &json!({ "approval_id": "a-1", "status": "pending", "approval_url": url })
+            ),
+            Outcome::Pending {
+                approval_id: "a-1".into(),
+                expires_at: None,
+                approval_url: Some(url.into())
+            }
+        );
+        assert!(matches!(
+            parse_consume(&json!({ "outcome": "pending", "approval_id": "a-1" })),
+            Outcome::Pending {
+                approval_url: None,
+                ..
+            }
+        ));
     }
 
     #[test]

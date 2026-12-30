@@ -256,9 +256,20 @@ pub fn note_for(outcome: &Outcome) -> Option<String> {
     const DO_NOT_REPHRASE: &str = "Do not rephrase it: a rephrased statement is a different \
          statement and no approval covers it.";
     match outcome {
-        Outcome::Pending { approval_id, .. } => Some(format!(
+        Outcome::Pending {
+            approval_id,
+            approval_url,
+            ..
+        } => Some(format!(
             "A person has been asked to approve this exact statement (approval {approval_id}). \
-             It stays blocked until somebody decides. {DO_NOT_REPHRASE}"
+             It stays blocked until somebody decides.{} {DO_NOT_REPHRASE}",
+            // The page the control plane renders, when it sent one. On this wire
+            // there is nothing to show it in, so the agent is given the link to
+            // pass to a person — never to open itself.
+            approval_url
+                .as_deref()
+                .map(|u| format!(" They decide at {u}; show them the link."))
+                .unwrap_or_default()
         )),
         Outcome::Denied {
             approval_id,
@@ -641,6 +652,7 @@ mod tests {
             Outcome::Pending {
                 approval_id: "ap-1".into(),
                 expires_at: None,
+                approval_url: None,
             },
             Outcome::Denied {
                 approval_id: "ap-1".into(),
@@ -686,6 +698,7 @@ mod tests {
         let pending = note_for(&Outcome::Pending {
             approval_id: "ap-1".into(),
             expires_at: None,
+            approval_url: None,
         })
         .unwrap();
         assert!(pending.contains("has been asked"));
@@ -693,6 +706,23 @@ mod tests {
             pending.contains("Do not rephrase"),
             "the one instruction that matters while a person decides: {pending}"
         );
+        // No URL from the control plane, no URL in the note: this wire has no
+        // way to know the dashboard's host, so nothing is invented.
+        assert!(!pending.contains("http"), "{pending}");
+
+        let with_page = note_for(&Outcome::Pending {
+            approval_id: "ap-1".into(),
+            expires_at: None,
+            approval_url: Some("https://console.vericto.test/dashboard/approvals/ap-1".into()),
+        })
+        .unwrap();
+        assert!(
+            with_page.contains("https://console.vericto.test/dashboard/approvals/ap-1"),
+            "{with_page}"
+        );
+        // Told to show it to a person, never to open it: an agent that opens an
+        // approval page is the agent approving itself.
+        assert!(with_page.contains("show them the link"), "{with_page}");
 
         let denied = note_for(&Outcome::Denied {
             approval_id: "ap-1".into(),

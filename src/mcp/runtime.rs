@@ -102,6 +102,10 @@ pub struct Runtime {
 pub struct ClientInfo {
     pub name: Option<String>,
     pub version: Option<String>,
+    /// Whether `initialize` declared `elicitation` with `url` mode. Form mode
+    /// is never used here (see [`crate::mcp::elicit`]), so nothing else about
+    /// the capability is kept.
+    pub elicitation_url: bool,
 }
 
 /// Who is calling.
@@ -110,11 +114,27 @@ pub struct Caller {
     pub transport: Transport,
     pub identity: Option<Identity>,
     pub client: ClientInfo,
+    /// The way back to this client for a server-initiated request. Set by the
+    /// stdio transport only: the HTTP one answers GET with 405, so it has no
+    /// stream to send one on.
+    pub elicit: Option<Arc<crate::mcp::elicit::Channel>>,
 }
 
 impl Caller {
     pub fn key_id(&self) -> Option<&str> {
         self.identity.as_ref().and_then(|i| i.key_id.as_deref())
+    }
+
+    /// Shows the approval page in the client, when this one said it can show a
+    /// URL. `false` means nobody was shown anything — the agent is told the
+    /// same thing either way, because the statement is blocked either way.
+    pub fn show_approval_url(&self, approval_id: &str, url: &str, message: &str) -> bool {
+        if !self.client.elicitation_url {
+            return false;
+        }
+        self.elicit
+            .as_ref()
+            .is_some_and(|c| c.open_url(approval_id, url, message))
     }
 }
 
@@ -151,6 +171,7 @@ impl Runtime {
             transport: Transport::Stdio,
             identity,
             client,
+            elicit: None,
         }
     }
 

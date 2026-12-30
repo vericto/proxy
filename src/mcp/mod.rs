@@ -28,6 +28,7 @@ pub mod config;
 pub mod control;
 pub mod credential;
 pub mod db;
+pub mod elicit;
 pub mod env_warning;
 pub mod errors;
 pub mod execute;
