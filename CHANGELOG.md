@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.4.0] - 2026-12-30
+
+**The person, not the agent, sees the approval page.** A statement waiting for a
+decision still answers `PENDING_APPROVAL` and still does not run; what changes is
+who hears about it. A host that can show a URL is handed the approval page
+directly, so the human reads the link in their own client instead of relying on
+the agent to pass it along. Nothing in this release can let a statement run that
+the rules refuse: Gate W (`MCP_WRITE_TIERS_ALLOWED = false`) and the control
+plane's refusal to put a workspace in `enforce` mode both still hold.
+
 ### Added
 
 - **The person sees the approval page in their own client (URL-mode
@@ -3603,7 +3613,8 @@ the service now targets the rebranded engine.
 - Optional control-plane link: ruleset hot-sync and telemetry reporting.
 - `/health` and `/metrics` (p50/p99 latency) endpoints.
 
-[Unreleased]: https://github.com/vericto/proxy/compare/v5.3.0...HEAD
+[Unreleased]: https://github.com/vericto/proxy/compare/v5.4.0...HEAD
+[5.4.0]: https://github.com/vericto/proxy/compare/v5.3.0...v5.4.0
 [5.3.0]: https://github.com/vericto/proxy/compare/v5.2.3...v5.3.0
 [5.2.3]: https://github.com/vericto/proxy/compare/v5.2.2...v5.2.3
 [5.2.2]: https://github.com/vericto/proxy/compare/v5.2.1...v5.2.2
